@@ -429,14 +429,14 @@ class DatabaseService:
             if not client:
                 raise RuntimeError("Cannot add member: User JWT token is missing or unauthenticated.")
             try:
-                res = client.table("workspace_members").insert({
-                    "workspace_id": str(workspace_id),
-                    "user_id": str(new_user_id),
-                    "role": role
+                rpc_res = client.rpc("add_workspace_member", {
+                    "p_workspace_id": str(workspace_id),
+                    "p_user_id": str(new_user_id),
+                    "p_role": role
                 }).execute()
-                if not res.data:
-                    raise RuntimeError("Failed to insert workspace member.")
-                return res.data[0] if isinstance(res.data, list) else res.data
+                if not rpc_res.data:
+                    raise RuntimeError("Failed to add workspace member via RPC.")
+                return rpc_res.data[0] if isinstance(rpc_res.data, list) else rpc_res.data
             except Exception as e:
                 logger.error(f"Failed to add workspace member in Supabase: {e}")
                 raise RuntimeError(f"Database error while adding member: {e}")

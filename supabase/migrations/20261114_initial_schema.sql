@@ -1,7 +1,7 @@
 -- ==============================================================================
 -- Cloud-Based Intelligent Meeting Analysis & Management System
 -- Initial Migration: Schema, Indexes, Foreign Keys & Complete RLS Security
--- Migration Version: 20261114_initial_schema (Final Hardened Edition v11 - Granular Role Assignment Policy)
+-- Migration Version: 20261114_initial_schema (Final Hardened Edition v13 - Complete RPC Member Mutation Architecture & Deadlock Elimination)
 -- ==============================================================================
 
 -- 1. Enable Required Extensions
@@ -36,7 +36,7 @@ CREATE TABLE IF NOT EXISTS public.workspace_members (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
     workspace_id UUID NOT NULL REFERENCES public.workspaces(id) ON DELETE CASCADE,
     user_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
-    role VARCHAR(50) DEFAULT 'member' CHECK (role IN ('owner', 'admin', 'member', 'guest')),
+    role VARCHAR(50) NOT NULL DEFAULT 'member' CHECK (role IN ('owner', 'admin', 'member', 'guest')),
     joined_at TIMESTAMPTZ DEFAULT NOW(),
     UNIQUE(workspace_id, user_id)
 );
@@ -554,6 +554,93 @@ BEGIN
 END;
 $$;
 
+-- Secure Workspace Member Creation / Invitation RPC (Deadlock-Free with Upfront Workspace Locking)
+CREATE OR REPLACE FUNCTION public.add_workspace_member(
+    p_workspace_id pg_catalog.uuid,
+    p_user_id pg_catalog.uuid,
+    p_role pg_catalog.text DEFAULT 'member'
+)
+RETURNS public.workspace_members
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+    v_caller_id pg_catalog.uuid;
+    v_ws_owner_id pg_catalog.uuid;
+    v_caller_role pg_catalog.text;
+    v_new_member public.workspace_members;
+BEGIN
+    -- 1. Validate caller authentication
+    v_caller_id := auth.uid();
+    IF v_caller_id IS NULL THEN
+        RAISE EXCEPTION 'Unauthenticated: User must be signed in to add or invite a workspace member';
+    END IF;
+
+    -- 2. Validate requested role
+    IF p_role NOT IN ('admin', 'member', 'guest') THEN
+        IF p_role = 'owner' THEN
+            RAISE EXCEPTION 'Ownership cannot be assigned via member creation. Use create_workspace_with_owner or transfer_workspace_ownership.';
+        ELSE
+            RAISE EXCEPTION 'Invalid role: %. Role must be one of: admin, member, guest', p_role;
+        END IF;
+    END IF;
+
+    -- 3. Acquire NO KEY UPDATE lock on parent workspace FIRST to serialize with concurrent operations
+    SELECT w.owner_id INTO v_ws_owner_id
+    FROM public.workspaces w
+    WHERE w.id = p_workspace_id
+    FOR NO KEY UPDATE;
+
+    IF v_ws_owner_id IS NULL THEN
+        RAISE EXCEPTION 'Workspace % not found', p_workspace_id;
+    END IF;
+
+    -- 4. Verify caller's membership and permissions in this workspace
+    SELECT wm.role INTO v_caller_role
+    FROM public.workspace_members wm
+    WHERE wm.workspace_id = p_workspace_id AND wm.user_id = v_caller_id;
+
+    IF v_caller_role IS NULL THEN
+        RAISE EXCEPTION 'Access denied: Caller is not a member of workspace %', p_workspace_id;
+    END IF;
+
+    -- Rule 1: Only the workspace owner can create or assign another admin
+    IF p_role = 'admin' THEN
+        IF v_caller_role <> 'owner' THEN
+            RAISE EXCEPTION 'Access denied: Only the workspace owner can create or assign another admin';
+        END IF;
+    -- Rule 2: Owners and admins can invite users with member or guest role
+    ELSIF p_role IN ('member', 'guest') THEN
+        IF v_caller_role NOT IN ('owner', 'admin') THEN
+            RAISE EXCEPTION 'Access denied: Only workspace owners and admins can invite new members';
+        END IF;
+    ELSE
+        RAISE EXCEPTION 'Access denied: Only workspace owners and admins can invite new members';
+    END IF;
+
+    -- 5. Verify target user exists in profiles
+    IF NOT EXISTS (SELECT 1 FROM public.profiles WHERE id = p_user_id) THEN
+        RAISE EXCEPTION 'User % not found in profiles', p_user_id;
+    END IF;
+
+    -- 6. Check if user is already a member
+    IF EXISTS (
+        SELECT 1 FROM public.workspace_members wm
+        WHERE wm.workspace_id = p_workspace_id AND wm.user_id = p_user_id
+    ) THEN
+        RAISE EXCEPTION 'User % is already a member of workspace %', p_user_id, p_workspace_id;
+    END IF;
+
+    -- 7. Insert member record
+    INSERT INTO public.workspace_members (workspace_id, user_id, role)
+    VALUES (p_workspace_id, p_user_id, p_role)
+    RETURNING * INTO v_new_member;
+
+    RETURN v_new_member;
+END;
+$$;
+
 -- Internal Helper: Validate Single Workspace Owner Consistency with Mutual Exclusion Lock
 CREATE OR REPLACE FUNCTION public.check_single_workspace_owner(p_ws_id pg_catalog.uuid)
 RETURNS void
@@ -735,25 +822,15 @@ BEGIN
         END IF;
     END IF;
 
-    -- 2. Enforce Single-Workspace Scoping for Statements
+    -- 2. Enforce Single-Workspace Scoping for Statements BEFORE acquiring secondary locks!
+    -- Crucial Deadlock Defense: Check statement workspace context BEFORE requesting a lock on v_target_ws_id.
+    -- If a transaction attempts a cross-workspace bulk mutation (e.g. Tx1: wsA -> wsB; Tx2: wsB -> wsA),
+    -- evaluating statement scope FIRST ensures that on row 2, each transaction immediately raises an exception
+    -- and aborts WITHOUT requesting a lock on the other workspace, preventing cyclic wait states.
     v_is_authenticated := (COALESCE(auth.role(), '') = 'authenticated' OR auth.uid() IS NOT NULL);
     v_active_ws_str := pg_catalog.current_setting('public.statement_active_workspace_id', true);
 
-    IF v_active_ws_str IS NULL OR v_active_ws_str = '' THEN
-        -- First row in this statement: record active workspace ID
-        PERFORM pg_catalog.set_config('public.statement_active_workspace_id', v_target_ws_id::pg_catalog.text, true);
-
-        -- Acquire lock on parent workspace BEFORE modifying workspace_members
-        PERFORM 1
-        FROM public.workspaces w
-        WHERE w.id = v_target_ws_id
-        FOR NO KEY UPDATE;
-
-        IF NOT FOUND AND TG_OP <> 'DELETE' THEN
-            RAISE EXCEPTION 'Foreign Key Error: Workspace % does not exist', v_target_ws_id;
-        END IF;
-    ELSE
-        -- Subsequent row in this statement
+    IF v_active_ws_str IS NOT NULL AND v_active_ws_str <> '' THEN
         IF v_active_ws_str = 'cross_workspace_movement' THEN
             RAISE EXCEPTION 'Security Policy Violation: Cannot mutate additional membership rows in a statement moving a row across workspaces.';
         END IF;
@@ -763,14 +840,28 @@ BEGIN
             IF v_is_authenticated THEN
                 RAISE EXCEPTION 'Security Policy Violation: Cross-workspace bulk membership mutations in a single statement are prohibited. Statement locked workspace % but attempted mutation on workspace %', 
                     v_active_ws_id, v_target_ws_id;
-            ELSE
-                -- Non-authenticated / maintenance: lock additional workspace
-                PERFORM 1
-                FROM public.workspaces w
-                WHERE w.id = v_target_ws_id
-                FOR NO KEY UPDATE;
             END IF;
         END IF;
+    END IF;
+
+    -- 3. UNCONDITIONAL Database-Enforced Upfront Parent Workspace Lock
+    -- Robust Strategy: NEVER rely on a custom GUC or client-controlled state as proof that
+    -- a workspace lock has already been acquired.
+    -- In PostgreSQL, row-level locks are strictly reentrant within the current transaction.
+    -- Acquiring FOR NO KEY UPDATE on v_target_ws_id directly verifies the tuple lock in the
+    -- database lock manager, preventing any GUC tampering, CTE spoofing, or skip-lock bypass.
+    PERFORM 1
+    FROM public.workspaces w
+    WHERE w.id = v_target_ws_id
+    FOR NO KEY UPDATE;
+
+    IF NOT FOUND AND TG_OP <> 'DELETE' THEN
+        RAISE EXCEPTION 'Foreign Key Error: Workspace % does not exist', v_target_ws_id;
+    END IF;
+
+    -- Record active workspace ID on first row of this statement
+    IF v_active_ws_str IS NULL OR v_active_ws_str = '' THEN
+        PERFORM pg_catalog.set_config('public.statement_active_workspace_id', v_target_ws_id::pg_catalog.text, true);
     END IF;
 
     IF TG_OP = 'DELETE' THEN
@@ -1334,8 +1425,8 @@ GRANT UPDATE (
     media_mime_type, status, updated_at
 ) ON public.meetings TO authenticated;
 
-REVOKE UPDATE, DELETE ON public.workspace_members FROM authenticated, anon, PUBLIC;
-GRANT SELECT, INSERT ON public.workspace_members TO authenticated;
+REVOKE INSERT, UPDATE, DELETE ON public.workspace_members FROM authenticated, anon, PUBLIC;
+GRANT SELECT ON public.workspace_members TO authenticated;
 
 -- Function Execution Rights Configured Individually
 REVOKE ALL ON FUNCTION public.safe_cast_uuid(pg_catalog.text) FROM PUBLIC, anon;
@@ -1352,6 +1443,9 @@ GRANT EXECUTE ON FUNCTION public.create_workspace_with_owner(pg_catalog.text, pg
 
 REVOKE ALL ON FUNCTION public.transfer_workspace_ownership(pg_catalog.uuid, pg_catalog.uuid) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.transfer_workspace_ownership(pg_catalog.uuid, pg_catalog.uuid) TO authenticated;
+
+REVOKE ALL ON FUNCTION public.add_workspace_member(pg_catalog.uuid, pg_catalog.uuid, pg_catalog.text) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.add_workspace_member(pg_catalog.uuid, pg_catalog.uuid, pg_catalog.text) TO authenticated;
 
 REVOKE ALL ON FUNCTION public.update_workspace_member_role(pg_catalog.uuid, pg_catalog.uuid, pg_catalog.text) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.update_workspace_member_role(pg_catalog.uuid, pg_catalog.uuid, pg_catalog.text) TO authenticated;

@@ -10,6 +10,10 @@ class WorkspaceCreate(BaseModel):
 class MemberRoleUpdate(BaseModel):
     role: str = Field(..., pattern="^(admin|member|guest)$")
 
+class MemberInviteRequest(BaseModel):
+    user_id: str
+    role: str = Field(default="member", pattern="^(admin|member|guest)$")
+
 class WorkspaceMemberResponse(BaseModel):
     id: UUID
     user_id: UUID

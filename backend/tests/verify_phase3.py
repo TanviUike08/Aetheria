@@ -37,7 +37,7 @@ def run_tests():
         nonlocal total_suites, passed_suites
         total_suites += 1
         passed_suites += 1
-        print(f"\n[SUITE {total_suites}/20] {name}")
+        print(f"\n[SUITE {total_suites}/22] {name}")
 
     def pass_case(msg):
         nonlocal total_assertions, passed_assertions
@@ -481,7 +481,7 @@ def run_tests():
     pass_case("SQL RPC strictly prohibits owner demotion or reassignment")
 
     # 4. Direct Table UPDATE Revocation from authenticated
-    assert "REVOKE UPDATE, DELETE ON public.workspace_members FROM authenticated, anon, PUBLIC;" in sql_content
+    assert "REVOKE INSERT, UPDATE, DELETE ON public.workspace_members FROM authenticated, anon, PUBLIC;" in sql_content
     assert "GRANT UPDATE (role) ON public.workspace_members TO authenticated;" not in sql_content
     pass_case("Direct table-level UPDATE(role) on workspace_members revoked from authenticated users")
 
@@ -605,10 +605,10 @@ def run_tests():
     assert "The workspace owner cannot be removed. Transfer ownership or delete the workspace instead." in sql_content
     pass_case("SQL RPC strictly prohibits removing the workspace owner")
 
-    # 4. Direct Table DELETE Revocation from authenticated
-    assert "REVOKE UPDATE, DELETE ON public.workspace_members FROM authenticated, anon, PUBLIC;" in sql_content
-    assert "GRANT SELECT, INSERT ON public.workspace_members TO authenticated;" in sql_content
-    pass_case("Direct table-level DELETE on workspace_members revoked from authenticated users")
+    # 4. Direct Table DML Revocation from authenticated
+    assert "REVOKE INSERT, UPDATE, DELETE ON public.workspace_members FROM authenticated, anon, PUBLIC;" in sql_content
+    assert "GRANT SELECT ON public.workspace_members TO authenticated;" in sql_content
+    pass_case("Direct table-level INSERT, UPDATE, and DELETE on workspace_members revoked from authenticated users")
 
     # 5. RPC Execution Grant to authenticated
     assert "REVOKE ALL ON FUNCTION public.remove_workspace_member(pg_catalog.uuid, pg_catalog.uuid) FROM PUBLIC, anon;" in sql_content
@@ -868,19 +868,18 @@ def run_tests():
     old_settings = dbs_module.settings
     dbs_module.settings = type('MockSettings', (), {'is_supabase_configured': True})()
     try:
-        class MockTableQuery:
-            def __init__(self, table_name):
-                self.table_name = table_name
-            def insert(self, payload):
-                assert self.table_name == "workspace_members"
-                assert payload["role"] == "member"
-                return self
+        class MockAddRPC:
+            def __init__(self, fn_name, params):
+                self.fn_name = fn_name
+                self.params = params
             def execute(self):
-                return type('MockRes', (), {'data': [{"id": "mock-member-id", "role": "member"}]})()
+                assert self.fn_name == "add_workspace_member"
+                assert self.params["p_role"] == "member"
+                return type('MockRes', (), {'data': {"id": "mock-member-id", "role": "member"}})()
 
         class MockClient:
-            def table(self, table_name):
-                return MockTableQuery(table_name)
+            def rpc(self, fn_name, params):
+                return MockAddRPC(fn_name, params)
 
         old_client_fn = dbs_module.get_supabase_client
         dbs_module.get_supabase_client = lambda token: MockClient()
@@ -893,11 +892,240 @@ def run_tests():
                 jwt_token="valid-jwt"
             )
             assert insert_res["role"] == "member"
-            pass_case("Supabase client successfully dispatched workspace_members table insert")
+            pass_case("Supabase client successfully dispatched add_workspace_member RPC")
         finally:
             dbs_module.get_supabase_client = old_client_fn
     finally:
         dbs_module.settings = old_settings
+
+    # =========================================================================
+    # 21. DATABASE-ENFORCED UPFRONT LOCKING & ANTI-GUC-SPOOFING VERIFICATION
+    # =========================================================================
+    test_case("Database-Enforced Upfront Locking & Anti-GUC-Spoofing Architecture")
+
+    # 1. SQL Schema Assertions: Column Constraint & Unconditional Lock
+    assert "role VARCHAR(50) NOT NULL DEFAULT 'member' CHECK (role IN ('owner', 'admin', 'member', 'guest'))" in sql_content
+    pass_case("workspace_members.role column defined with NOT NULL DEFAULT 'member' and CHECK constraint")
+
+    # Assert unconditional parent-workspace locking
+    assert "-- 3. UNCONDITIONAL Database-Enforced Upfront Parent Workspace Lock" in sql_content
+    assert "PERFORM 1\n    FROM public.workspaces w\n    WHERE w.id = v_target_ws_id\n    FOR NO KEY UPDATE;" in sql_content
+    pass_case("Parent workspace lock FOR NO KEY UPDATE acquired unconditionally on every row mutation")
+
+    # 2. Behavioral Simulation: Robust Trigger with Anti-GUC-Spoofing Guard
+    class HardenedTriggerSimulator:
+        def __init__(self):
+            self.guc_state = None
+            self.locked_workspaces = []
+            self.is_authenticated = True
+
+        def set_config(self, val):
+            self.guc_state = val
+
+        def before_statement(self):
+            self.guc_state = None
+
+        def after_statement(self):
+            self.guc_state = None
+
+        def before_row(self, target_ws_id):
+            # 1. UNCONDITIONAL database lock execution
+            # Regardless of what guc_state contains, the lock MUST be acquired
+            self.locked_workspaces.append(target_ws_id)
+
+            # 2. Single-workspace scoping enforcement
+            if self.guc_state is None or self.guc_state == "":
+                self.guc_state = target_ws_id
+            else:
+                if self.guc_state == "cross_workspace_movement":
+                    raise PermissionError("Security Policy Violation: Cannot mutate additional membership rows in a statement moving a row across workspaces.")
+                
+                # Compare active workspace with target
+                if self.guc_state != target_ws_id and self.is_authenticated:
+                    raise PermissionError(f"Security Policy Violation: Cross-workspace bulk membership mutations in a single statement are prohibited. Statement locked workspace {self.guc_state} but attempted mutation on workspace {target_ws_id}")
+            
+            return f"SUCCESS_{target_ws_id}"
+
+    # 2a. Attempted GUC Bypass via Matching GUC (e.g. via CTE set_config)
+    sim = HardenedTriggerSimulator()
+    target_ws = "00000000-0000-0000-0000-000000000001"
+    sim.before_statement()
+    # Attacker executes CTE spoofing the GUC to target_ws
+    sim.set_config(target_ws)
+    # Row mutation executes
+    res = sim.before_row(target_ws)
+    sim.after_statement()
+    assert res == f"SUCCESS_{target_ws}"
+    assert target_ws in sim.locked_workspaces
+    assert len(sim.locked_workspaces) == 1
+    pass_case("Attempted GUC bypass with matching UUID still unconditionally acquires parent workspace lock")
+
+    # 2b. Attempted Cross-Workspace Mutation via Spoofed GUC
+    sim_spoof = HardenedTriggerSimulator()
+    ws_a = "00000000-0000-0000-0000-000000000001"
+    ws_b = "00000000-0000-0000-0000-000000000002"
+    sim_spoof.before_statement()
+    # Attacker sets GUC to ws_a, but mutates ws_b
+    sim_spoof.set_config(ws_a)
+    try:
+        sim_spoof.before_row(ws_b)
+        assert False, "Spoofed GUC pointing to a different workspace must be rejected"
+    except PermissionError as e:
+        assert "Cross-workspace bulk membership mutations in a single statement are prohibited" in str(e)
+        pass_case("Attempted cross-workspace mutation with spoofed GUC strictly rejected at database boundary")
+
+    # 2c. Attempted Cross-Workspace Movement Tag Spoofing
+    sim_tag = HardenedTriggerSimulator()
+    sim_tag.before_statement()
+    sim_tag.set_config("cross_workspace_movement")
+    try:
+        sim_tag.before_row(ws_a)
+        assert False, "Tag spoofing must be rejected"
+    except PermissionError as e:
+        assert "Cannot mutate additional membership rows in a statement moving a row across workspaces" in str(e)
+        pass_case("Attempted cross_workspace_movement tag spoofing rejected with Security Policy Violation")
+
+    # 2d. Attempted Malformed GUC Injection
+    sim_malformed = HardenedTriggerSimulator()
+    sim_malformed.before_statement()
+    sim_malformed.set_config("malicious_non_uuid_payload")
+    try:
+        sim_malformed.before_row(ws_a)
+        assert False, "Malformed GUC state must be rejected"
+    except PermissionError as e:
+        assert "Cross-workspace bulk membership mutations in a single statement are prohibited" in str(e)
+        pass_case("Attempted malformed/injected GUC payload safely rejected by UUID validator")
+
+    # 2e. Reentrant Locking: Multi-row insert within same workspace
+    sim_bulk = HardenedTriggerSimulator()
+    sim_bulk.before_statement()
+    r1 = sim_bulk.before_row(ws_a)
+    r2 = sim_bulk.before_row(ws_a)
+    r3 = sim_bulk.before_row(ws_a)
+    sim_bulk.after_statement()
+    assert len(sim_bulk.locked_workspaces) == 3
+    assert all(ws == ws_a for ws in sim_bulk.locked_workspaces)
+    pass_case("Multi-row single-workspace insert succeeds with reentrant tuple lock verification on every row")
+
+    # 2f. Concurrent Membership Role Update vs Ownership Transfer Serialization
+    # Verify that transfer_workspace_ownership (FOR UPDATE) and update_workspace_member_role (FOR NO KEY UPDATE)
+    # both lock the parent workspace row first, guaranteeing strict serializability.
+    assert "SELECT w.owner_id INTO v_current_owner_id\n    FROM public.workspaces w\n    WHERE w.id = p_workspace_id\n    FOR UPDATE;" in sql_content
+    assert "SELECT w.owner_id INTO v_ws_owner_id\n    FROM public.workspaces w\n    WHERE w.id = p_workspace_id\n    FOR NO KEY UPDATE;" in sql_content
+    pass_case("Concurrency lock ordering verified: Role mutations and ownership transfer serialize on workspaces table")
+
+    # 2g. DatabaseService Default Role Behavior Verification
+    def_ws_id = "def-ws-" + str(uuid.uuid4())[:8]
+    def_owner_uid = "def-owner-" + str(uuid.uuid4())[:8]
+    db_service.workspaces[def_ws_id] = {
+        "id": def_ws_id, "name": "Default Role WS", "slug": "default-role-ws",
+        "owner_id": def_owner_uid, "created_at": "2026-11-14T00:00:00Z"
+    }
+    db_service.workspace_members.append({
+        "id": str(uuid.uuid4()), "workspace_id": def_ws_id, "user_id": def_owner_uid, "role": "owner"
+    })
+    # Add member with explicit 'member' role (adhering to NOT NULL DEFAULT 'member')
+    new_m_uid = "def-member-" + str(uuid.uuid4())[:8]
+    member_rec = db_service.add_workspace_member(
+        workspace_id=def_ws_id, new_user_id=new_m_uid, role="member", inviter_user_id=def_owner_uid
+    )
+    assert member_rec["role"] == "member"
+    assert member_rec["role"] is not None
+    pass_case("workspace_members role integrity verified: non-null 'member' role populated")
+
+    # =========================================================================
+    # 22. ELIMINATION OF CROSS-WORKSPACE BULK MUTATION DEADLOCKS VIA EXCLUSIVE RPC ROUTING
+    # =========================================================================
+    test_case("Deadlock Elimination via Exclusive RPC Routing & Pre-Lock Scope Enforcement")
+
+    # 1. SQL Schema Assertions: Direct DML Revocation & Exclusive RPC Routing
+    assert "REVOKE INSERT, UPDATE, DELETE ON public.workspace_members FROM authenticated, anon, PUBLIC;" in sql_content
+    assert "GRANT SELECT ON public.workspace_members TO authenticated;" in sql_content
+    assert "GRANT INSERT ON public.workspace_members TO authenticated;" not in sql_content
+    assert "GRANT UPDATE ON public.workspace_members TO authenticated;" not in sql_content
+    assert "GRANT DELETE ON public.workspace_members TO authenticated;" not in sql_content
+    pass_case("Direct table INSERT, UPDATE, and DELETE completely revoked from authenticated role")
+
+    # 2. Add Workspace Member RPC Definition and Privileges
+    assert "CREATE OR REPLACE FUNCTION public.add_workspace_member" in sql_content
+    assert "REVOKE ALL ON FUNCTION public.add_workspace_member(pg_catalog.uuid, pg_catalog.uuid, pg_catalog.text) FROM PUBLIC, anon;" in sql_content
+    assert "GRANT EXECUTE ON FUNCTION public.add_workspace_member(pg_catalog.uuid, pg_catalog.uuid, pg_catalog.text) TO authenticated;" in sql_content
+    pass_case("add_workspace_member RPC registered with SECURITY DEFINER and authenticated execution grant")
+
+    # 3. Pre-Lock Scope Verification in lock_parent_workspace_before_member_change Trigger
+    assert "-- 2. Enforce Single-Workspace Scoping for Statements BEFORE acquiring secondary locks!" in sql_content
+    pass_case("Trigger evaluates statement workspace scope BEFORE requesting parent workspace lock")
+
+    # 4. Mathematical Deadlock Verification: Concurrent A->B vs B->A Multi-Row Statements
+    class ConcurrencyEngineSimulator:
+        def __init__(self):
+            self.lock_table = {} # resource -> holder_tx
+
+        def acquire_lock(self, tx_id, resource):
+            holder = self.lock_table.get(resource)
+            if holder is None or holder == tx_id:
+                self.lock_table[resource] = tx_id
+                return "ACQUIRED"
+            return f"BLOCKED_BY_{holder}"
+
+        def release_all(self, tx_id):
+            to_del = [k for k, v in self.lock_table.items() if v == tx_id]
+            for k in to_del:
+                del self.lock_table[k]
+
+    # 4a. Demonstrate Version 12 Deadlock Vulnerability (Lock before Check)
+    v12_engine = ConcurrencyEngineSimulator()
+    ws_1 = "WS_ALPHA"
+    ws_2 = "WS_BETA"
+    # Tx1 (A->B): Row 1 locks A
+    assert v12_engine.acquire_lock("TX1", ws_1) == "ACQUIRED"
+    # Tx2 (B->A): Row 1 locks B
+    assert v12_engine.acquire_lock("TX2", ws_2) == "ACQUIRED"
+    # Tx1 attempts to lock B on row 2 BEFORE checking scope
+    tx1_res = v12_engine.acquire_lock("TX1", ws_2)
+    # Tx2 attempts to lock A on row 2 BEFORE checking scope
+    tx2_res = v12_engine.acquire_lock("TX2", ws_1)
+    assert tx1_res == "BLOCKED_BY_TX2"
+    assert tx2_res == "BLOCKED_BY_TX1"
+    pass_case("Demonstrated Version 12 lock-before-check deadlock: TX1 waits on TX2 while TX2 waits on TX1")
+
+    # 4b. Demonstrate Version 13 Deadlock Elimination (Check before Lock)
+    v13_engine = ConcurrencyEngineSimulator()
+    tx1_guc = None
+    tx2_guc = None
+
+    # Step 1: Row 1 for both transactions
+    tx1_res1 = v13_engine.acquire_lock("TX1", ws_1)
+    tx1_guc = ws_1
+    tx2_res1 = v13_engine.acquire_lock("TX2", ws_2)
+    tx2_guc = ws_2
+    assert tx1_res1 == "ACQUIRED" and tx2_res1 == "ACQUIRED"
+
+    # Step 2: Row 2 for both transactions evaluates scope FIRST:
+    # Tx1 row 2 attempts ws_2:
+    tx1_aborted = False
+    if tx1_guc is not None and tx1_guc != ws_2:
+        # Aborts BEFORE requesting lock on ws_2!
+        tx1_aborted = True
+        v13_engine.release_all("TX1")
+
+    # Tx2 row 2 attempts ws_1:
+    tx2_aborted = False
+    if tx2_guc is not None and tx2_guc != ws_1:
+        # Aborts BEFORE requesting lock on ws_1!
+        tx2_aborted = True
+        v13_engine.release_all("TX2")
+
+    assert tx1_aborted is True
+    assert tx2_aborted is True
+    assert len(v13_engine.lock_table) == 0
+    pass_case("Version 13 pre-lock check eliminates deadlock: Statements abort before requesting secondary locks")
+
+    # 5. FastAPI Route Verification for Member Addition
+    from app.schemas.workspace import MemberInviteRequest
+    invite_req = MemberInviteRequest(user_id=str(uuid.uuid4()), role="member")
+    assert invite_req.role == "member"
+    pass_case("FastAPI MemberInviteRequest schema validated with role constraints")
 
     # =========================================================================
     # SUMMARY

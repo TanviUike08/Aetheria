@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException, status
 from typing import List, Dict, Any
-from app.schemas.workspace import WorkspaceCreate, WorkspaceResponse, MemberRoleUpdate
+from app.schemas.workspace import WorkspaceCreate, WorkspaceResponse, MemberRoleUpdate, MemberInviteRequest
 from app.schemas.common import ApiResponse
 from app.db.database_service import db_service
 from app.api.deps import get_current_user, verify_workspace_membership
@@ -65,6 +65,36 @@ def get_workspace_details(
         message="Fetched workspace details",
         data=target
     )
+
+@router.post("/{workspace_id}/members", response_model=ApiResponse[Dict[str, Any]])
+def add_member(
+    workspace_id: str,
+    req: MemberInviteRequest,
+    current_user: Dict[str, Any] = Depends(get_current_user)
+):
+    """
+    Adds/invites a member to a workspace via the secure add_workspace_member RPC.
+    """
+    verify_workspace_membership(workspace_id=workspace_id, current_user=current_user)
+    try:
+        new_member = db_service.add_workspace_member(
+            workspace_id=workspace_id,
+            new_user_id=req.user_id,
+            role=req.role,
+            inviter_user_id=current_user["id"],
+            jwt_token=current_user.get("token")
+        )
+        return ApiResponse(
+            success=True,
+            message="Workspace member added successfully",
+            data=new_member
+        )
+    except PermissionError as e:
+        raise HTTPException(status_code=403, detail=str(e))
+    except (KeyError, ValueError) as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
 
 @router.patch("/{workspace_id}/members/{target_user_id}", response_model=ApiResponse[Dict[str, Any]])
 def update_member_role(
