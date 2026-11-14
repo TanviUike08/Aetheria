@@ -1,7 +1,7 @@
 -- ==============================================================================
 -- Cloud-Based Intelligent Meeting Analysis & Management System
 -- Initial Migration: Schema, Indexes, Foreign Keys & Complete RLS Security
--- Migration Version: 20261114_initial_schema (Final Hardened Edition v13 - Complete RPC Member Mutation Architecture & Deadlock Elimination)
+-- Migration Version: 20261114_initial_schema (Final Hardened Edition v14 - Universal Single-Workspace Scope Enforcement)
 -- ==============================================================================
 
 -- 1. Enable Required Extensions
@@ -762,7 +762,6 @@ DECLARE
     v_second_ws_id pg_catalog.uuid;
     v_active_ws_str pg_catalog.text;
     v_active_ws_id pg_catalog.uuid;
-    v_is_authenticated pg_catalog.bool;
 BEGIN
     -- 1. Identify Target Workspace for the current row
     IF TG_OP = 'INSERT' THEN
@@ -822,12 +821,22 @@ BEGIN
         END IF;
     END IF;
 
-    -- 2. Enforce Single-Workspace Scoping for Statements BEFORE acquiring secondary locks!
+    -- 2. Universal Single-Workspace Scoping Enforcement (All Caller Roles)
     -- Crucial Deadlock Defense: Check statement workspace context BEFORE requesting a lock on v_target_ws_id.
     -- If a transaction attempts a cross-workspace bulk mutation (e.g. Tx1: wsA -> wsB; Tx2: wsB -> wsA),
     -- evaluating statement scope FIRST ensures that on row 2, each transaction immediately raises an exception
     -- and aborts WITHOUT requesting a lock on the other workspace, preventing cyclic wait states.
-    v_is_authenticated := (COALESCE(auth.role(), '') = 'authenticated' OR auth.uid() IS NOT NULL);
+    -- In v14, this restriction applies UNIVERSALLY to all roles (authenticated, service_role, and superuser).
+    --
+    -- Operational Limitation Note:
+    -- In PostgreSQL, row-level locks on target tuples (in ExecUpdate / ExecDelete) are acquired by the engine
+    -- BEFORE BEFORE-ROW triggers fire. While authenticated users have direct DML completely revoked
+    -- (routing exclusively through single-workspace RPCs), privileged callers (service_role, superuser)
+    -- executing direct multi-row UPDATE/DELETE statements across multiple workspaces concurrently could
+    -- still experience engine-level tuple lock wait cycles if statements touch rows in opposing orders.
+    -- Universal single-workspace scoping guarantees that any statement attempting to span multiple workspaces
+    -- is aborted on the second workspace row, but operational maintenance scripts should strictly scope DML
+    -- to one workspace per statement or execute sequentially to avoid unconstrained engine tuple contention.
     v_active_ws_str := pg_catalog.current_setting('public.statement_active_workspace_id', true);
 
     IF v_active_ws_str IS NOT NULL AND v_active_ws_str <> '' THEN
@@ -837,10 +846,8 @@ BEGIN
 
         v_active_ws_id := public.safe_cast_uuid(v_active_ws_str);
         IF v_active_ws_id IS DISTINCT FROM v_target_ws_id THEN
-            IF v_is_authenticated THEN
-                RAISE EXCEPTION 'Security Policy Violation: Cross-workspace bulk membership mutations in a single statement are prohibited. Statement locked workspace % but attempted mutation on workspace %', 
-                    v_active_ws_id, v_target_ws_id;
-            END IF;
+            RAISE EXCEPTION 'Security Policy Violation: Cross-workspace bulk membership mutations in a single statement are prohibited. Statement locked workspace % but attempted mutation on workspace %', 
+                v_active_ws_id, v_target_ws_id;
         END IF;
     END IF;
 

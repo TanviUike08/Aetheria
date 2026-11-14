@@ -405,7 +405,7 @@ def run_tests():
     assert "REVOKE ALL ON FUNCTION public.cleanup_workspace_member_mutation_statement() FROM PUBLIC, anon, authenticated;" in sql_content
     pass_case("Statement-level trigger routines locked out from PostgREST RPC invocation")
 
-    # Behavioral Simulation of Multi-Workspace Concurrency Guard
+    # Behavioral Simulation of Multi-Workspace Concurrency Guard (Universal Single-Workspace Enforcement)
     class StatementMutationGuard:
         def __init__(self):
             self.active_workspace_id = None
@@ -422,9 +422,8 @@ def run_tests():
                 self.active_workspace_id = target_ws_id
                 return f"LOCKED_{target_ws_id}"
             elif self.active_workspace_id != target_ws_id:
-                if self.is_authenticated:
-                    raise PermissionError(f"Cross-workspace bulk membership mutations in a single statement are prohibited. Locked {self.active_workspace_id}, attempted {target_ws_id}")
-                return f"MAINTENANCE_LOCKED_{target_ws_id}"
+                # Universal enforcement across all caller roles (authenticated and privileged)
+                raise PermissionError(f"Cross-workspace bulk membership mutations in a single statement are prohibited. Locked {self.active_workspace_id}, attempted {target_ws_id}")
             return f"SAME_WS_ALLOWED_{target_ws_id}"
 
     guard = StatementMutationGuard()
@@ -438,15 +437,29 @@ def run_tests():
     assert res2 == "SAME_WS_ALLOWED_00000000-0000-0000-0000-000000000001"
     pass_case("Normal single-workspace bulk mutation succeeds and acquires lock once upfront")
 
-    # Scenario B: Cross-workspace bulk mutation by authenticated user (strictly blocked)
+    # Scenario B1: Cross-workspace bulk mutation by authenticated user (strictly blocked)
     guard.before_statement()
+    guard.is_authenticated = True
     guard.before_row("00000000-0000-0000-0000-000000000001")
     try:
         guard.before_row("00000000-0000-0000-0000-000000000002")
         assert False, "Cross-workspace bulk mutation should have been rejected"
     except PermissionError as e:
         assert "Cross-workspace bulk membership mutations in a single statement are prohibited" in str(e)
-        pass_case("Cross-workspace bulk mutation across different workspaces rejected before second lock can be requested")
+        pass_case("Cross-workspace bulk mutation across different workspaces rejected before second lock can be requested (authenticated)")
+    finally:
+        guard.after_statement()
+
+    # Scenario B2: Cross-workspace bulk mutation by privileged caller / service_role (universally blocked in v14)
+    guard.before_statement()
+    guard.is_authenticated = False
+    guard.before_row("00000000-0000-0000-0000-000000000001")
+    try:
+        guard.before_row("00000000-0000-0000-0000-000000000002")
+        assert False, "Cross-workspace bulk mutation by service_role should have been rejected"
+    except PermissionError as e:
+        assert "Cross-workspace bulk membership mutations in a single statement are prohibited" in str(e)
+        pass_case("Cross-workspace bulk mutation universally rejected for privileged service_role without role bypass")
     finally:
         guard.after_statement()
 
@@ -907,10 +920,11 @@ def run_tests():
     assert "role VARCHAR(50) NOT NULL DEFAULT 'member' CHECK (role IN ('owner', 'admin', 'member', 'guest'))" in sql_content
     pass_case("workspace_members.role column defined with NOT NULL DEFAULT 'member' and CHECK constraint")
 
-    # Assert unconditional parent-workspace locking
+    # Assert unconditional parent-workspace locking & elimination of v_is_authenticated bypass
     assert "-- 3. UNCONDITIONAL Database-Enforced Upfront Parent Workspace Lock" in sql_content
     assert "PERFORM 1\n    FROM public.workspaces w\n    WHERE w.id = v_target_ws_id\n    FOR NO KEY UPDATE;" in sql_content
-    pass_case("Parent workspace lock FOR NO KEY UPDATE acquired unconditionally on every row mutation")
+    assert "v_is_authenticated" not in sql_content
+    pass_case("Parent workspace lock FOR NO KEY UPDATE acquired unconditionally on every row mutation (role bypass eliminated)")
 
     # 2. Behavioral Simulation: Robust Trigger with Anti-GUC-Spoofing Guard
     class HardenedTriggerSimulator:
@@ -933,7 +947,7 @@ def run_tests():
             # Regardless of what guc_state contains, the lock MUST be acquired
             self.locked_workspaces.append(target_ws_id)
 
-            # 2. Single-workspace scoping enforcement
+            # 2. Single-workspace scoping enforcement (universal across all caller roles)
             if self.guc_state is None or self.guc_state == "":
                 self.guc_state = target_ws_id
             else:
@@ -941,7 +955,7 @@ def run_tests():
                     raise PermissionError("Security Policy Violation: Cannot mutate additional membership rows in a statement moving a row across workspaces.")
                 
                 # Compare active workspace with target
-                if self.guc_state != target_ws_id and self.is_authenticated:
+                if self.guc_state != target_ws_id:
                     raise PermissionError(f"Security Policy Violation: Cross-workspace bulk membership mutations in a single statement are prohibited. Statement locked workspace {self.guc_state} but attempted mutation on workspace {target_ws_id}")
             
             return f"SUCCESS_{target_ws_id}"
@@ -1053,10 +1067,14 @@ def run_tests():
     pass_case("add_workspace_member RPC registered with SECURITY DEFINER and authenticated execution grant")
 
     # 3. Pre-Lock Scope Verification in lock_parent_workspace_before_member_change Trigger
-    assert "-- 2. Enforce Single-Workspace Scoping for Statements BEFORE acquiring secondary locks!" in sql_content
-    pass_case("Trigger evaluates statement workspace scope BEFORE requesting parent workspace lock")
+    assert "-- 2. Universal Single-Workspace Scoping Enforcement (All Caller Roles)" in sql_content
+    pass_case("Trigger evaluates statement workspace scope BEFORE requesting parent workspace lock (Universal Enforcement)")
 
-    # 4. Mathematical Deadlock Verification: Concurrent A->B vs B->A Multi-Row Statements
+    # 4. Concurrency Deadlock Simulation: Engine Tuple Locking & Statement-Level Scope Verification
+    # Note: This is an architectural simulation of PostgreSQL lock manager behavior and trigger execution order.
+    # In live PostgreSQL, ExecUpdate/ExecDelete acquire tuple write locks on workspace_members rows BEFORE
+    # BEFORE-ROW triggers execute. For authenticated callers, direct DML is revoked, completely avoiding this.
+    # For privileged direct DML, the trigger strictly enforces single-workspace scoping, preventing multi-workspace cyclic locks.
     class ConcurrencyEngineSimulator:
         def __init__(self):
             self.lock_table = {} # resource -> holder_tx
@@ -1089,15 +1107,15 @@ def run_tests():
     assert tx2_res == "BLOCKED_BY_TX1"
     pass_case("Demonstrated Version 12 lock-before-check deadlock: TX1 waits on TX2 while TX2 waits on TX1")
 
-    # 4b. Demonstrate Version 13 Deadlock Elimination (Check before Lock)
-    v13_engine = ConcurrencyEngineSimulator()
+    # 4b. Demonstrate Version 14 Universal Deadlock Elimination (Check before Lock)
+    v14_engine = ConcurrencyEngineSimulator()
     tx1_guc = None
     tx2_guc = None
 
     # Step 1: Row 1 for both transactions
-    tx1_res1 = v13_engine.acquire_lock("TX1", ws_1)
+    tx1_res1 = v14_engine.acquire_lock("TX1", ws_1)
     tx1_guc = ws_1
-    tx2_res1 = v13_engine.acquire_lock("TX2", ws_2)
+    tx2_res1 = v14_engine.acquire_lock("TX2", ws_2)
     tx2_guc = ws_2
     assert tx1_res1 == "ACQUIRED" and tx2_res1 == "ACQUIRED"
 
@@ -1107,19 +1125,19 @@ def run_tests():
     if tx1_guc is not None and tx1_guc != ws_2:
         # Aborts BEFORE requesting lock on ws_2!
         tx1_aborted = True
-        v13_engine.release_all("TX1")
+        v14_engine.release_all("TX1")
 
     # Tx2 row 2 attempts ws_1:
     tx2_aborted = False
     if tx2_guc is not None and tx2_guc != ws_1:
         # Aborts BEFORE requesting lock on ws_1!
         tx2_aborted = True
-        v13_engine.release_all("TX2")
+        v14_engine.release_all("TX2")
 
     assert tx1_aborted is True
     assert tx2_aborted is True
-    assert len(v13_engine.lock_table) == 0
-    pass_case("Version 13 pre-lock check eliminates deadlock: Statements abort before requesting secondary locks")
+    assert len(v14_engine.lock_table) == 0
+    pass_case("Version 14 universal pre-lock check eliminates cyclic workspace locks: Statements abort before secondary locks")
 
     # 5. FastAPI Route Verification for Member Addition
     from app.schemas.workspace import MemberInviteRequest
