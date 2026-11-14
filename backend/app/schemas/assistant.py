@@ -1,0 +1,21 @@
+from pydantic import BaseModel, Field
+from typing import Optional, List, Dict, Any
+
+class AssistantQueryRequest(BaseModel):
+    workspace_id: str
+    meeting_id: Optional[str] = None
+    question: str = Field(..., min_length=2)
+
+class CitationItem(BaseModel):
+    meeting_id: str
+    meeting_title: str
+    meeting_date: str
+    timestamp: float
+    quote: str
+    speaker: Optional[str] = "Speaker"
+
+class AssistantQueryResponse(BaseModel):
+    question: str
+    answer: str
+    citations: List[CitationItem] = []
+    has_evidence: bool = True
