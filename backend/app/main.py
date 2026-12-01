@@ -12,6 +12,8 @@ from app.api.v1.workspaces import router as workspaces_router
 from app.api.v1.meetings import router as meetings_router
 from app.api.v1.tasks import router as tasks_router
 from app.api.v1.decisions import router as decisions_router
+from app.api.v1.analytics import router as analytics_router
+from app.api.v1.assistant import router as assistant_router
 
 logging.basicConfig(
     level=logging.INFO if settings.DEBUG else logging.WARNING,
@@ -57,6 +59,8 @@ def create_application() -> FastAPI:
     app.include_router(meetings_router, prefix="/api/v1")
     app.include_router(tasks_router, prefix="/api/v1")
     app.include_router(decisions_router, prefix="/api/v1")
+    app.include_router(analytics_router, prefix="/api/v1")
+    app.include_router(assistant_router, prefix="/api/v1")
     app.include_router(demo_router, prefix="/api/v1")
 
     @app.get("/")

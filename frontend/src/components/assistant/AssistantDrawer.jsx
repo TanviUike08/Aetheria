@@ -1,38 +1,119 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
+import { useNavigate } from 'react-router-dom';
 import {
   Sparkles,
   Send,
   Bot,
-  User,
-  Quote,
-  Clock,
-  ExternalLink,
-  HelpCircle,
-  X
+  X,
+  Trash2,
+  AlertTriangle
 } from 'lucide-react';
 import { assistantService } from '../../services/assistantService';
+
+const WELCOME_DRAWER_MESSAGE = {
+  id: 'welcome',
+  role: 'assistant',
+  text: 'Hello! I am your Intelligent Meeting Memory Assistant. I retrieve answers grounded across all your team meetings, citing exact transcript timestamps and dates.',
+  citations: [],
+};
 
 const SUGGESTED_QUERIES = [
   'What decisions were made regarding authentication?',
   'Which tasks are still pending from our meetings?',
-  'What did Elena commit to in the Sprint 5 review?',
+  'What did the team agree to in the architecture review?',
 ];
 
 export default function AssistantDrawer({ workspaceId, isOpen, onClose, onNavigateMeeting }) {
-  const [messages, setMessages] = useState([
-    {
-      id: 'welcome',
-      role: 'assistant',
-      text: 'Hello! I am your Intelligent Meeting Memory Assistant. I retrieve answers grounded across all your team meetings, citing exact transcript timestamps and dates.',
-      citations: [],
-    },
-  ]);
+  const navigate = useNavigate();
+  const [messages, setMessages] = useState([WELCOME_DRAWER_MESSAGE]);
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
+  const [loadingHistory, setLoadingHistory] = useState(false);
+  const [clearing, setClearing] = useState(false);
+  const [historyError, setHistoryError] = useState('');
+
+  const loadDrawerHistory = useCallback(async () => {
+    if (!isOpen || !workspaceId) {
+      if (!workspaceId) setMessages([WELCOME_DRAWER_MESSAGE]);
+      return;
+    }
+    try {
+      setLoadingHistory(true);
+      setHistoryError('');
+      const rows = await assistantService.getAssistantHistory(workspaceId);
+      if (!rows || rows.length === 0) {
+        setMessages([WELCOME_DRAWER_MESSAGE]);
+      } else {
+        const hydrated = [WELCOME_DRAWER_MESSAGE];
+        rows.forEach((row) => {
+          hydrated.push({ id: `hist-u-${row.id}`, role: 'user', text: row.query });
+          hydrated.push({
+            id: `hist-a-${row.id}`,
+            role: 'assistant',
+            text: row.response,
+            citations: row.citations || [],
+            hasEvidence: (row.citations || []).length > 0,
+          });
+        });
+        setMessages(hydrated);
+      }
+    } catch (err) {
+      console.warn('Failed to load drawer assistant history:', err);
+      const rawMsg = err?.response?.data?.detail || err?.message || 'Unable to load history.';
+      setHistoryError(
+        rawMsg === 'Not Found'
+          ? 'Assistant history endpoint returned 404 Not Found. Restart the backend server to load /api/v1/assistant/history.'
+          : rawMsg
+      );
+      setMessages([WELCOME_DRAWER_MESSAGE]);
+    } finally {
+      setLoadingHistory(false);
+    }
+  }, [isOpen, workspaceId]);
+
+  useEffect(() => {
+    loadDrawerHistory();
+  }, [loadDrawerHistory]);
+
+  const handleClearHistory = async () => {
+    if (!workspaceId || clearing) return;
+    setClearing(true);
+    setHistoryError('');
+    try {
+      await assistantService.clearAssistantHistory(workspaceId);
+      setMessages([WELCOME_DRAWER_MESSAGE]);
+    } catch (err) {
+      setHistoryError(err?.response?.data?.detail || err?.message || 'Failed to clear history.');
+    } finally {
+      setClearing(false);
+    }
+  };
+
+  const handleMeetingClick = (meetingId) => {
+    if (onNavigateMeeting) {
+      onNavigateMeeting(meetingId);
+    } else if (meetingId) {
+      navigate(`/meetings/${meetingId}`);
+    }
+    if (onClose) onClose();
+  };
 
   const handleSend = async (queryText) => {
     const textToSend = queryText || input;
     if (!textToSend.trim() || loading) return;
+
+    if (!workspaceId) {
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `err-${Date.now()}`,
+          role: 'assistant',
+          text: 'Please select an active workspace before querying the assistant.',
+          citations: [],
+        },
+      ]);
+      return;
+    }
 
     const userMsg = {
       id: `user-${Date.now()}`,
@@ -45,7 +126,7 @@ export default function AssistantDrawer({ workspaceId, isOpen, onClose, onNaviga
 
     try {
       const res = await assistantService.queryAssistant(
-        workspaceId || '00000000-0000-0000-0000-000000000010',
+        workspaceId,
         textToSend
       );
 
@@ -57,6 +138,9 @@ export default function AssistantDrawer({ workspaceId, isOpen, onClose, onNaviga
         hasEvidence: res.has_evidence,
       };
       setMessages((prev) => [...prev, aiMsg]);
+      if (res?.persisted === false) {
+        setHistoryError('Answer generated, but this conversation could not be saved to workspace history.');
+      }
     } catch (err) {
       setMessages((prev) => [
         ...prev,
@@ -75,120 +159,156 @@ export default function AssistantDrawer({ workspaceId, isOpen, onClose, onNaviga
   if (!isOpen) return null;
 
   return (
-    <div className="fixed inset-y-0 right-0 w-full sm:w-[450px] z-50 bg-navy-950/95 backdrop-blur-xl border-l border-brand-purple/30 shadow-glow-lg flex flex-col animate-slideLeft">
-      {/* Header */}
-      <div className="h-16 px-6 border-b border-navy-800 flex items-center justify-between">
-        <div className="flex items-center gap-2.5">
-          <div className="w-8 h-8 rounded-lg bg-gradient-to-tr from-brand-violet to-brand-electric flex items-center justify-center text-white shadow-glow-sm">
-            <Bot size={18} />
+    <div className="fixed inset-0 z-50 overflow-hidden flex justify-end">
+      {/* Dimmed Backdrop */}
+      <div
+        onClick={onClose}
+        className="absolute inset-0 bg-navy-950/70 backdrop-blur-sm transition-opacity"
+      />
+
+      {/* Slide-out Drawer Panel */}
+      <div className="relative w-full max-w-md h-full bg-navy-900 border-l border-brand-purple/30 shadow-2xl flex flex-col z-10 animate-slideLeft">
+        {/* Drawer Header */}
+        <div className="p-4 border-b border-navy-800 flex items-center justify-between">
+          <div className="flex items-center gap-2.5">
+            <div className="w-8 h-8 rounded-lg bg-gradient-to-tr from-brand-violet to-brand-electric flex items-center justify-center text-white shadow-glow-sm">
+              <Bot size={18} />
+            </div>
+            <div>
+              <h3 className="text-sm font-bold text-white leading-tight">
+                Meeting Memory RAG
+              </h3>
+              <span className="text-[10px] text-brand-glow font-mono uppercase tracking-wider">
+                ChromaDB Grounded
+              </span>
+            </div>
           </div>
-          <div>
-            <h3 className="text-sm font-bold text-white tracking-wide">
-              AI Meeting Memory
-            </h3>
-            <span className="text-[10px] text-brand-glow font-mono uppercase tracking-wider block">
-              Grounded RAG Engine
-            </span>
+
+          <div className="flex items-center gap-1.5">
+            {messages.length > 1 && workspaceId && (
+              <button
+                type="button"
+                disabled={clearing || loading}
+                onClick={handleClearHistory}
+                className="p-1.5 rounded-lg hover:bg-rose-500/15 text-slate-400 hover:text-rose-300 disabled:opacity-40 transition"
+                title="Clear conversation history"
+              >
+                <Trash2 size={15} />
+              </button>
+            )}
+            <button
+              onClick={onClose}
+              className="p-1.5 rounded-lg hover:bg-navy-800 text-slate-400 hover:text-white transition"
+            >
+              <X size={18} />
+            </button>
           </div>
         </div>
 
-        <button
-          onClick={onClose}
-          className="p-1.5 rounded-lg bg-navy-900 text-slate-400 hover:text-white hover:bg-navy-800 transition"
-        >
-          <X size={18} />
-        </button>
-      </div>
-
-      {/* Suggested Queries */}
-      <div className="p-3 bg-navy-900/40 border-b border-navy-850 overflow-x-auto flex gap-2 no-scrollbar">
-        {SUGGESTED_QUERIES.map((q, idx) => (
-          <button
-            key={idx}
-            onClick={() => handleSend(q)}
-            className="shrink-0 px-2.5 py-1 rounded-full bg-navy-850 hover:bg-brand-violet/20 border border-brand-purple/20 hover:border-brand-purple/40 text-[11px] text-slate-300 transition"
-          >
-            {q}
-          </button>
-        ))}
-      </div>
-
-      {/* Messages Feed */}
-      <div className="flex-1 p-4 overflow-y-auto space-y-4">
-        {messages.map((msg) => (
-          <div
-            key={msg.id}
-            className={`flex flex-col ${msg.role === 'user' ? 'items-end' : 'items-start'}`}
-          >
-            <div
-              className={`max-w-[85%] rounded-2xl p-3.5 text-xs leading-relaxed ${
-                msg.role === 'user'
-                  ? 'bg-gradient-to-r from-brand-violet to-brand-purple text-white shadow-glow-sm'
-                  : 'bg-navy-900/90 border border-navy-800 text-slate-200'
-              }`}
-            >
-              <p>{msg.text}</p>
-
-              {/* Citations Block */}
-              {msg.citations && msg.citations.length > 0 && (
-                <div className="mt-3 pt-2.5 border-t border-brand-purple/20 space-y-2">
-                  <div className="flex items-center gap-1 text-[10px] uppercase font-bold tracking-wider text-brand-glow font-mono">
-                    <Quote size={11} />
-                    <span>Supporting Evidence ({msg.citations.length})</span>
-                  </div>
-
-                  {msg.citations.map((cite, cIdx) => (
-                    <div
-                      key={cIdx}
-                      className="p-2 rounded-lg bg-navy-950/80 border border-navy-800 text-[11px] text-slate-300 space-y-1 hover:border-brand-purple/40 transition cursor-pointer"
-                      onClick={() => onNavigateMeeting && onNavigateMeeting(cite.meeting_id)}
-                    >
-                      <div className="flex items-center justify-between text-[10px] text-brand-glow font-medium">
-                        <span className="font-semibold truncate max-w-[200px]">{cite.meeting_title}</span>
-                        <span className="font-mono flex items-center gap-0.5">
-                          <Clock size={10} />
-                          {Math.floor(cite.timestamp / 60)}:{(cite.timestamp % 60).toString().padStart(2, '0')}s
-                        </span>
-                      </div>
-                      <p className="italic text-slate-400 font-mono text-[10px] line-clamp-2">
-                        "{cite.quote}"
-                      </p>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          </div>
-        ))}
-
-        {loading && (
-          <div className="flex items-center gap-2 p-3 text-xs text-brand-glow font-mono">
-            <Sparkles size={14} className="animate-spin" />
-            <span>Searching meeting memory & synthesizing citations...</span>
+        {historyError && (
+          <div className="mx-3 mt-2 p-2.5 rounded-lg bg-rose-500/10 border border-rose-500/30 flex items-center gap-2 text-[11px] text-rose-300">
+            <AlertTriangle size={13} className="text-rose-400 shrink-0" />
+            <span className="truncate">{historyError}</span>
           </div>
         )}
-      </div>
 
-      {/* Input Box */}
-      <div className="p-4 border-t border-navy-800 bg-navy-950">
+        {/* Suggested Queries */}
+        <div className="p-3 border-b border-navy-800/80 bg-navy-950/40">
+          <div className="flex items-center gap-1.5 text-[10px] uppercase font-semibold text-slate-400 mb-2 font-mono">
+            <Sparkles size={11} className="text-brand-glow" />
+            <span>Suggested Queries</span>
+          </div>
+          <div className="space-y-1.5">
+            {SUGGESTED_QUERIES.map((q, idx) => (
+              <button
+                key={idx}
+                onClick={() => handleSend(q)}
+                className="w-full text-left p-2 rounded-lg bg-navy-900/60 hover:bg-navy-800 border border-brand-purple/20 text-[11px] text-slate-300 hover:text-white transition line-clamp-1"
+              >
+                {q}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* Message Stream */}
+        <div className="flex-1 p-4 overflow-y-auto space-y-4">
+          {loadingHistory ? (
+            <div className="h-24 flex items-center justify-center gap-2 text-xs text-slate-400 font-mono">
+              <div className="w-4 h-4 border-2 border-brand-purple border-t-transparent rounded-full animate-spin" />
+              <span>Loading history...</span>
+            </div>
+          ) : messages.map((m) => (
+            <div
+              key={m.id}
+              className={`flex flex-col ${m.role === 'user' ? 'items-end' : 'items-start'}`}
+            >
+              <div
+                className={`max-w-[90%] rounded-2xl p-3.5 text-xs leading-relaxed space-y-2 ${m.role === 'user'
+                    ? 'bg-gradient-to-r from-brand-violet to-brand-purple text-white shadow-glow-sm'
+                    : 'bg-navy-950/80 border border-brand-purple/20 text-slate-200'
+                  }`}
+              >
+                <p>{m.text}</p>
+
+                {/* Evidence citations */}
+                {m.citations && m.citations.length > 0 && (
+                  <div className="pt-2 border-t border-brand-purple/20 space-y-1.5">
+                    <span className="text-[10px] uppercase font-bold text-brand-glow font-mono block">
+                      Sources ({m.citations.length})
+                    </span>
+                    {m.citations.map((c, i) => (
+                      <div
+                        key={i}
+                        onClick={() => handleMeetingClick(c.meeting_id)}
+                        className="p-2 rounded-lg bg-navy-900/90 border border-navy-800 hover:border-brand-purple/40 cursor-pointer transition text-[11px] group"
+                      >
+                        <div className="flex items-center justify-between text-brand-glow">
+                          <span className="font-semibold group-hover:text-white transition">
+                            {c.meeting_title}
+                          </span>
+                          <span className="font-mono text-[10px] text-slate-400">
+                            @{Math.floor(c.timestamp / 60)}:{(c.timestamp % 60).toString().padStart(2, '0')}s
+                          </span>
+                        </div>
+                        <p className="text-[10px] text-slate-300 italic font-mono mt-0.5 line-clamp-2">
+                          "{c.quote}"
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          ))}
+
+          {loading && (
+            <div className="flex items-center gap-2 p-3 rounded-xl bg-navy-950 border border-brand-purple/30 text-xs text-brand-glow w-fit animate-pulse">
+              <Sparkles size={14} className="animate-spin" />
+              <span>Synthesizing meeting memory...</span>
+            </div>
+          )}
+        </div>
+
+        {/* Input Bar */}
         <form
           onSubmit={(e) => {
             e.preventDefault();
             handleSend();
           }}
-          className="flex items-center gap-2"
+          className="p-4 border-t border-navy-800 bg-navy-950/80 flex items-center gap-2"
         >
           <input
             type="text"
             value={input}
             onChange={(e) => setInput(e.target.value)}
-            placeholder="Ask about past decisions or commitments..."
+            placeholder="Ask anything about meetings..."
             className="flex-1 px-3.5 py-2.5 rounded-xl bg-navy-900 border border-navy-800 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-brand-purple"
           />
           <button
             type="submit"
             disabled={!input.trim() || loading}
-            className="p-2.5 rounded-xl bg-gradient-to-r from-brand-violet to-brand-electric hover:from-brand-purple text-white shadow-glow-sm disabled:opacity-40 transition active:scale-95"
+            className="p-2.5 rounded-xl bg-gradient-to-r from-brand-violet to-brand-electric text-white disabled:opacity-40 transition shadow-glow-sm"
           >
             <Send size={15} />
           </button>

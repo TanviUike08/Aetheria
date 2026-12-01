@@ -19,3 +19,16 @@ class AssistantQueryResponse(BaseModel):
     answer: str
     citations: List[CitationItem] = []
     has_evidence: bool = True
+    persisted: bool = False
+    conversation_id: Optional[str] = None
+
+
+class AssistantConversationItem(BaseModel):
+    id: str
+    workspace_id: str
+    user_id: str
+    meeting_id: Optional[str] = None
+    query: str
+    response: str
+    citations: List[CitationItem] = []
+    created_at: Optional[str] = None

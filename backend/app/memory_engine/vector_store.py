@@ -63,6 +63,8 @@ class VectorStoreManager:
                 {
                     "workspace_id": str(workspace_id),
                     "meeting_id": str(meeting_id),
+                    "meeting_title": str(c.get("meeting_title") or ""),
+                    "meeting_date": str(c.get("meeting_date") or ""),
                     "chunk_id": str(c["id"]),
                     "start_time": float(c.get("start_time", 0.0)),
                     "end_time": float(c.get("end_time", 0.0)),
@@ -137,6 +139,8 @@ class VectorStoreManager:
                         "text": doc,
                         "chunk_id": meta.get("chunk_id", ""),
                         "meeting_id": meta.get("meeting_id", ""),
+                        "meeting_title": meta.get("meeting_title", ""),
+                        "meeting_date": meta.get("meeting_date", ""),
                         "start_time": meta.get("start_time", 0.0),
                         "end_time": meta.get("end_time", 0.0),
                         "speaker": meta.get("speaker", "Unknown"),

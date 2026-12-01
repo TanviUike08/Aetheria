@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import Modal from '../common/Modal';
-import { ShieldCheck, Calendar, User, Clock, Check, Quote } from 'lucide-react';
+import { ShieldCheck, Calendar, User, Quote, AlertTriangle } from 'lucide-react';
 
 export default function TaskVerificationModal({ isOpen, onClose, task, onSave }) {
   const [formData, setFormData] = useState({
@@ -12,6 +12,8 @@ export default function TaskVerificationModal({ isOpen, onClose, task, onSave })
     status: 'pending',
     is_confirmed: true,
   });
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState('');
 
   useEffect(() => {
     if (task) {
@@ -19,24 +21,35 @@ export default function TaskVerificationModal({ isOpen, onClose, task, onSave })
         title: task.title || '',
         description: task.description || '',
         assigned_to_name: task.assigned_to_name || '',
-        due_date: task.due_date || '',
+        due_date: task.due_date ? String(task.due_date).slice(0, 10) : '',
         priority: task.priority || 'medium',
         status: task.status || 'pending',
         is_confirmed: task.is_confirmed !== undefined ? task.is_confirmed : true,
       });
+      setSaveError('');
+      setSaving(false);
     }
   }, [task]);
 
   if (!task) return null;
 
-  const handleSubmit = (e) => {
+  const handleSubmit = async (e) => {
     e.preventDefault();
-    onSave({
-      ...task,
-      ...formData,
-      is_confirmed: true, // Verification marks task as confirmed
-    });
-    onClose();
+    setSaveError('');
+    setSaving(true);
+    try {
+      await onSave({
+        ...task,
+        ...formData,
+        due_date: formData.due_date && formData.due_date.trim() ? formData.due_date.trim() : null,
+        is_confirmed: true, // Verification marks task as confirmed
+      });
+      onClose();
+    } catch (err) {
+      setSaveError(err?.message || 'Failed to save task verification. Please try again.');
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (
@@ -48,6 +61,12 @@ export default function TaskVerificationModal({ isOpen, onClose, task, onSave })
       maxWidth="max-w-lg"
     >
       <form onSubmit={handleSubmit} className="space-y-4">
+        {saveError && (
+          <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 flex items-center gap-2 text-xs text-rose-300">
+            <AlertTriangle size={14} className="text-rose-400 shrink-0" />
+            <span>{saveError}</span>
+          </div>
+        )}
         {/* Supporting Transcript Evidence Quote */}
         {task.quote_text && (
           <div className="p-3.5 rounded-xl bg-navy-950/80 border border-brand-purple/30 space-y-1.5">
@@ -169,10 +188,11 @@ export default function TaskVerificationModal({ isOpen, onClose, task, onSave })
           </button>
           <button
             type="submit"
-            className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-gradient-to-r from-brand-violet to-brand-electric hover:from-brand-purple text-xs font-semibold text-white shadow-glow-sm hover:shadow-glow-md transition active:scale-95"
+            disabled={saving}
+            className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-gradient-to-r from-brand-violet to-brand-electric hover:from-brand-purple text-xs font-semibold text-white shadow-glow-sm hover:shadow-glow-md disabled:opacity-50 transition active:scale-95"
           >
             <ShieldCheck size={15} />
-            <span>Confirm & Lock Task</span>
+            <span>{saving ? 'Saving...' : 'Confirm & Lock Task'}</span>
           </button>
         </div>
       </form>

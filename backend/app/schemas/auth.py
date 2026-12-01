@@ -30,3 +30,13 @@ class AuthResponse(BaseModel):
     user: UserProfileResponse
     workspaces: List[Dict[str, Any]] = []
     requires_email_confirmation: bool = False
+
+class ForgotPasswordRequest(BaseModel):
+    email: EmailStr
+
+class ResetPasswordRequest(BaseModel):
+    new_password: str = Field(..., min_length=6, max_length=100)
+    access_token: Optional[str] = None
+    refresh_token: Optional[str] = None
+    code: Optional[str] = None
+    token_hash: Optional[str] = None

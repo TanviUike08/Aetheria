@@ -1,12 +1,15 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import Optional
 from datetime import datetime
 
+
 class DecisionUpdate(BaseModel):
-    title: Optional[str] = None
+    title: Optional[str] = Field(None, min_length=2, max_length=255)
     description: Optional[str] = None
-    status: Optional[str] = None
+    category: Optional[str] = Field(None, min_length=2, max_length=100)
+    status: Optional[str] = Field(None, pattern="^(active|amended|revoked|deprecated)$")
     is_confirmed: Optional[bool] = None
+
 
 class DecisionResponse(BaseModel):
     id: str
@@ -20,6 +23,7 @@ class DecisionResponse(BaseModel):
     status: str = "active"
     is_confirmed: bool = False
     created_at: Optional[datetime] = None
+
 
 class MeetingLinkResponse(BaseModel):
     id: str

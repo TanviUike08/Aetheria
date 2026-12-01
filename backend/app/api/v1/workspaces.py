@@ -31,17 +31,24 @@ def create_workspace(
     """
     Creates a new multi-tenant workspace and assigns the creator as owner.
     """
-    ws = db_service.create_workspace(
-        name=req.name,
-        slug=req.slug,
-        owner_id=current_user["id"],
-        jwt_token=current_user.get("token")
-    )
-    return ApiResponse(
-        success=True,
-        message="Workspace created successfully",
-        data=ws
-    )
+    try:
+        ws = db_service.create_workspace(
+            name=req.name,
+            slug=req.slug,
+            owner_id=current_user["id"],
+            jwt_token=current_user.get("token")
+        )
+        return ApiResponse(
+            success=True,
+            message="Workspace created successfully",
+            data=ws
+        )
+    except PermissionError as e:
+        raise HTTPException(status_code=403, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
 
 @router.get("/{workspace_id}", response_model=ApiResponse[Dict[str, Any]])
 def get_workspace_details(
@@ -66,6 +73,31 @@ def get_workspace_details(
         data=target
     )
 
+@router.get("/{workspace_id}/members", response_model=ApiResponse[List[Dict[str, Any]]])
+def list_workspace_members(
+    workspace_id: str,
+    current_user: Dict[str, Any] = Depends(get_current_user)
+):
+    """
+    Lists members of an authorized workspace using the user's JWT and Supabase RLS.
+    """
+    verify_workspace_membership(workspace_id=workspace_id, current_user=current_user)
+    try:
+        members = db_service.get_workspace_members(
+            workspace_id=workspace_id,
+            user_id=current_user["id"],
+            jwt_token=current_user.get("token")
+        )
+        return ApiResponse(
+            success=True,
+            message=f"Fetched {len(members)} workspace members",
+            data=members
+        )
+    except PermissionError as e:
+        raise HTTPException(status_code=403, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
 @router.post("/{workspace_id}/members", response_model=ApiResponse[Dict[str, Any]])
 def add_member(
     workspace_id: str,
@@ -73,7 +105,7 @@ def add_member(
     current_user: Dict[str, Any] = Depends(get_current_user)
 ):
     """
-    Adds/invites a member to a workspace via the secure add_workspace_member RPC.
+    Adds/invites a registered member to a workspace by user_id or email using user-scoped JWT & RLS.
     """
     verify_workspace_membership(workspace_id=workspace_id, current_user=current_user)
     try:
@@ -82,7 +114,8 @@ def add_member(
             new_user_id=req.user_id,
             role=req.role,
             inviter_user_id=current_user["id"],
-            jwt_token=current_user.get("token")
+            jwt_token=current_user.get("token"),
+            email=req.email
         )
         return ApiResponse(
             success=True,

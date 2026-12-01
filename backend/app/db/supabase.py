@@ -46,6 +46,10 @@ def get_supabase_client(jwt_token: Optional[str] = None) -> Optional[Client]:
         token = jwt_token.split(" ", 1)[1].strip() if jwt_token.startswith("Bearer ") else jwt_token.strip()
         user_client = create_client(settings.supabase_url, settings.supabase_anon_key)
         user_client.postgrest.auth(token)
+        try:
+            user_client.storage._headers["authorization"] = f"Bearer {token}"
+        except Exception:
+            pass
         return user_client
     except Exception as e:
         logger.error(f"Failed to initialize user-scoped Supabase client: {e}")

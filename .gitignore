@@ -55,3 +55,7 @@ data/chromadb/
 media_cache/
 temp_audio/
 *.log
+# Local project data and test files
+backend/data/chromadb/
+scratch/
+sample-speech-short.wav

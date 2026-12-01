@@ -1,4 +1,5 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
+import { useNavigate } from 'react-router-dom';
 import {
   Upload,
   FileAudio,
@@ -15,6 +16,7 @@ const ALLOWED_EXTENSIONS = ['.mp3', '.wav', '.m4a', '.aac', '.mp4', '.webm', '.m
 const MAX_FILE_SIZE_BYTES = 250 * 1024 * 1024; // 250MB
 
 export default function MeetingUploadPage({ activeWorkspace, onUploadSuccess }) {
+  const navigate = useNavigate();
   const [file, setFile] = useState(null);
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
@@ -24,6 +26,15 @@ export default function MeetingUploadPage({ activeWorkspace, onUploadSuccess }) 
   const [errorMessage, setErrorMessage] = useState('');
   const [processingStage, setProcessingStage] = useState('Uploading recording...');
   const fileInputRef = useRef(null);
+  const pollIntervalRef = useRef(null);
+
+  useEffect(() => {
+    return () => {
+      if (pollIntervalRef.current) {
+        clearInterval(pollIntervalRef.current);
+      }
+    };
+  }, []);
 
   const validateFile = (selectedFile) => {
     if (!selectedFile) return false;
@@ -79,44 +90,84 @@ export default function MeetingUploadPage({ activeWorkspace, onUploadSuccess }) 
     e.preventDefault();
     if (!file || !title.trim()) return;
 
+    if (!activeWorkspace?.id) {
+      setStatus('error');
+      setErrorMessage('Please select an active workspace before uploading a meeting recording.');
+      return;
+    }
+
     setStatus('uploading');
     setUploadProgress(10);
-    setProcessingStage('Uploading to secure Supabase Storage...');
+    setProcessingStage('Uploading recording to secure Supabase Storage...');
 
     try {
       const formData = new FormData();
       formData.append('title', title);
       formData.append('file', file);
-      formData.append(
-        'workspace_id',
-        activeWorkspace?.id || '00000000-0000-0000-0000-000000000010'
-      );
+      formData.append('workspace_id', activeWorkspace.id);
+      if (description.trim()) {
+        formData.append('description', description.trim());
+      }
 
       const result = await meetingService.uploadMeeting(formData, (percent) => {
         setUploadProgress(percent);
       });
 
-      // Simulate asynchronous processing pipeline feedback for demo mode
       setStatus('processing');
-      setProcessingStage('FFmpeg normalizing audio to 16kHz mono...');
-      setTimeout(() => {
-        setProcessingStage('Whisper generating word-level timestamped transcript...');
-      }, 1200);
+      setProcessingStage('Uploaded to storage. Whisper speech-to-text transcribing audio...');
+      setUploadProgress(40);
 
-      setTimeout(() => {
-        setProcessingStage('Gemini analyzing decisions & candidate action items...');
-      }, 2500);
-
-      setTimeout(() => {
+      const meetingId = result?.meeting?.id;
+      if (!meetingId) {
         setStatus('success');
-        setProcessingStage('Analysis complete! Meeting indexed in ChromaDB.');
+        setProcessingStage('Meeting uploaded and queued for processing.');
         if (onUploadSuccess && result.meeting) {
           onUploadSuccess(result.meeting);
+        } else {
+          setTimeout(() => navigate('/meetings'), 1200);
         }
-      }, 3800);
+        return;
+      }
+
+      // Poll every 2 seconds until status is Completed or Failed
+      if (pollIntervalRef.current) {
+        clearInterval(pollIntervalRef.current);
+      }
+      pollIntervalRef.current = setInterval(async () => {
+        try {
+          const detail = await meetingService.getMeetingDetail(meetingId);
+          const currentStatus = detail?.status;
+          const job = detail?.processing_job;
+
+          if (job?.status_message) {
+            setProcessingStage(job.status_message);
+          }
+          if (job?.progress_percent) {
+            setUploadProgress(job.progress_percent);
+          }
+
+          if (currentStatus === 'completed') {
+            if (pollIntervalRef.current) clearInterval(pollIntervalRef.current);
+            setStatus('success');
+            setProcessingStage('Meeting transcribed, analyzed with Gemini, and indexed in ChromaDB successfully!');
+            setUploadProgress(100);
+            if (onUploadSuccess) {
+              setTimeout(() => onUploadSuccess(detail), 1200);
+            } else {
+              setTimeout(() => navigate(`/meetings/${meetingId}`), 1200);
+            }
+          } else if (currentStatus === 'failed') {
+            if (pollIntervalRef.current) clearInterval(pollIntervalRef.current);
+            setStatus('error');
+            setErrorMessage(job?.status_message || job?.error_details || detail?.error_message || 'Meeting processing failed during transcription or analysis.');
+          }
+        } catch (pollErr) {
+          console.warn('Error polling meeting detail:', pollErr);
+        }
+      }, 2000);
     } catch (err) {
       setStatus('error');
-      setErrorMessage(err.message);
+      setErrorMessage(err?.response?.data?.detail || err.message || 'Meeting upload failed.');
     }
   };
 
@@ -211,7 +262,7 @@ export default function MeetingUploadPage({ activeWorkspace, onUploadSuccess }) 
               Target Workspace
             </label>
             <div className="px-4 py-2.5 rounded-xl bg-navy-900/60 border border-navy-800 text-xs text-slate-400 font-mono">
-              {activeWorkspace?.name || 'Cloud Platform Squad'}
+              {activeWorkspace?.name || 'No Workspace Selected'}
             </div>
           </div>
         </div>
@@ -270,7 +321,7 @@ export default function MeetingUploadPage({ activeWorkspace, onUploadSuccess }) 
         <div className="flex items-center justify-end gap-3 pt-2">
           <button
             type="submit"
-            disabled={!file || !title.trim() || status === 'uploading' || status === 'processing'}
+            disabled={!file || !title.trim() || !activeWorkspace?.id || status === 'uploading' || status === 'processing'}
             className="flex items-center gap-2 px-6 py-2.5 rounded-xl bg-gradient-to-r from-brand-violet to-brand-electric hover:from-brand-purple text-white text-xs font-semibold shadow-glow-sm hover:shadow-glow-md disabled:opacity-40 transition-all active:scale-95"
           >
             <Upload size={16} />

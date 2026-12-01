@@ -1,4 +1,5 @@
 import React from 'react';
+import { useLocation, useNavigate } from 'react-router-dom';
 import {
   LayoutDashboard,
   Video,
@@ -8,24 +9,55 @@ import {
   Bot,
   BarChart3,
   Sparkles,
-  Database
+  Database,
+  Users
 } from 'lucide-react';
 
-const navItems = [
-  { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
-  { id: 'meetings', label: 'Meetings', icon: Video, count: '2' },
-  { id: 'upload', label: 'Upload Recording', icon: Upload },
-  { id: 'tasks', label: 'Action Items', icon: CheckSquare, count: '2' },
-  { id: 'decisions', label: 'Decision Traceability', icon: GitMerge, badge: 'Novel' },
-  { id: 'assistant', label: 'AI Meeting Memory', icon: Bot, badge: 'RAG' },
-  { id: 'analytics', label: 'Analytics', icon: BarChart3 },
-];
+export default function Sidebar({ counts = {}, activeTab, onTabChange }) {
+  const location = useLocation();
+  const navigate = useNavigate();
 
-export default function Sidebar({ activeTab, onTabChange }) {
+  const getActiveTab = () => {
+    if (activeTab) return activeTab;
+    const path = location.pathname;
+    if (path === '/' || path === '/dashboard') return 'dashboard';
+    if (path.startsWith('/meetings/upload')) return 'upload';
+    if (path.startsWith('/meetings')) return 'meetings';
+    if (path.startsWith('/tasks')) return 'tasks';
+    if (path.startsWith('/decisions')) return 'decisions';
+    if (path.startsWith('/assistant')) return 'assistant';
+    if (path.startsWith('/analytics')) return 'analytics';
+    if (path.startsWith('/workspace')) return 'workspace';
+    return 'dashboard';
+  };
+
+  const currentTab = getActiveTab();
+
+  const navItems = [
+    { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard, path: '/' },
+    { id: 'meetings', label: 'Meetings', icon: Video, count: counts.meetings !== undefined ? counts.meetings : null, path: '/meetings' },
+    { id: 'upload', label: 'Upload Recording', icon: Upload, path: '/meetings/upload' },
+    { id: 'tasks', label: 'Action Items', icon: CheckSquare, count: counts.tasks !== undefined ? counts.tasks : null, path: '/tasks' },
+    { id: 'decisions', label: 'Decision Traceability', icon: GitMerge, badge: 'Novel', path: '/decisions' },
+    { id: 'assistant', label: 'AI Meeting Memory', icon: Bot, badge: 'RAG', path: '/assistant' },
+    { id: 'analytics', label: 'Analytics', icon: BarChart3, path: '/analytics' },
+    { id: 'workspace', label: 'Workspace & Team', icon: Users, path: '/workspace' },
+  ];
+
+  const handleNavClick = (item) => {
+    if (onTabChange) {
+      onTabChange(item.id);
+    }
+    navigate(item.path);
+  };
+
   return (
     <aside className="w-64 border-r border-navy-800 bg-navy-950 flex flex-col shrink-0 min-h-screen">
       {/* Brand Header */}
-      <div className="h-16 px-6 flex items-center gap-3 border-b border-navy-800">
+      <div
+        onClick={() => navigate('/')}
+        className="h-16 px-6 flex items-center gap-3 border-b border-navy-800 cursor-pointer hover:bg-navy-900/40 transition"
+      >
         <div className="w-8 h-8 rounded-lg bg-gradient-to-tr from-brand-violet to-brand-fuchsia flex items-center justify-center text-white shadow-glow-sm">
           <Sparkles size={18} />
         </div>
@@ -47,11 +79,11 @@ export default function Sidebar({ activeTab, onTabChange }) {
 
         {navItems.map((item) => {
           const Icon = item.icon;
-          const isActive = activeTab === item.id;
+          const isActive = currentTab === item.id;
           return (
             <button
               key={item.id}
-              onClick={() => onTabChange(item.id)}
+              onClick={() => handleNavClick(item)}
               className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-lg text-sm font-medium transition-all duration-200 ${
                 isActive
                   ? 'bg-gradient-to-r from-brand-violet/25 to-brand-electric/15 text-white border border-brand-purple/40 shadow-glow-sm'
@@ -72,7 +104,7 @@ export default function Sidebar({ activeTab, onTabChange }) {
                 </span>
               )}
 
-              {item.count && (
+              {item.count !== null && item.count !== undefined && (
                 <span className="px-2 py-0.5 rounded-full text-xs font-mono bg-navy-800 text-slate-400">
                   {item.count}
                 </span>

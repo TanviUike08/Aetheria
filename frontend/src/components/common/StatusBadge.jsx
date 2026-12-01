@@ -31,6 +31,31 @@ const statusConfigs = {
     bg: 'bg-violet-500/15 text-violet-300 border-violet-500/40',
     dot: 'bg-violet-400',
   },
+  deprecated: {
+    label: 'Superseded',
+    bg: 'bg-amber-500/10 text-amber-300 border-amber-500/30',
+    dot: 'bg-amber-400',
+  },
+  revoked: {
+    label: 'Revoked',
+    bg: 'bg-rose-500/10 text-rose-300 border-rose-500/30',
+    dot: 'bg-rose-400',
+  },
+  uploaded: {
+    label: 'Uploaded',
+    bg: 'bg-slate-500/10 text-slate-300 border-slate-500/30',
+    dot: 'bg-slate-400',
+  },
+  blocked: {
+    label: 'Blocked',
+    bg: 'bg-rose-500/10 text-rose-400 border-rose-500/30',
+    dot: 'bg-rose-400',
+  },
+  cancelled: {
+    label: 'Cancelled',
+    bg: 'bg-slate-500/10 text-slate-400 border-slate-500/30',
+    dot: 'bg-slate-400',
+  },
   failed: {
     label: 'Failed',
     bg: 'bg-rose-500/10 text-rose-400 border-rose-500/30',
@@ -39,7 +64,8 @@ const statusConfigs = {
 };
 
 export default function StatusBadge({ status = 'pending', labelOverride = null }) {
-  const config = statusConfigs[status.toLowerCase()] || statusConfigs.pending;
+  const key = (status || 'pending').toLowerCase();
+  const config = statusConfigs[key] || statusConfigs.pending;
 
   return (
     <span

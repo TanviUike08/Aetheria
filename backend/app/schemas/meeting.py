@@ -1,4 +1,4 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from typing import Optional, List, Dict, Any
 from datetime import datetime
 from uuid import UUID
@@ -8,6 +8,22 @@ class MeetingCreate(BaseModel):
     title: str = Field(..., min_length=2, max_length=255)
     description: Optional[str] = None
     meeting_date: Optional[datetime] = None
+
+
+class MeetingUpdate(BaseModel):
+    title: Optional[str] = Field(None, min_length=2, max_length=255)
+    description: Optional[str] = Field(None, max_length=5000)
+    meeting_date: Optional[datetime] = None
+
+    @field_validator("title")
+    @classmethod
+    def validate_title_non_empty(cls, v: Optional[str]) -> Optional[str]:
+        if v is not None:
+            cleaned = v.strip()
+            if len(cleaned) < 2:
+                raise ValueError("Title must contain at least 2 non-whitespace characters.")
+            return cleaned
+        return v
 
 class TranscriptSegmentResponse(BaseModel):
     id: str
