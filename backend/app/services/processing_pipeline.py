@@ -9,7 +9,9 @@ Orchestrates:
 """
 
 import os
+import re
 import json
+import math
 import uuid
 import logging
 import traceback
@@ -20,14 +22,15 @@ import httpx
 from app.config import settings
 from app.db.database_service import db_service
 from app.memory_engine.vector_store import vector_store
+from app.services.diarization import assign_speaker_labels
 
 logger = logging.getLogger("meeting_platform.pipeline")
 
 
 def _transcribe_media(file_bytes: Optional[bytes], filename: str) -> List[Dict[str, Any]]:
     """
-    Transcribes media using faster-whisper.
-    Requires faster-whisper and FFmpeg. Never generates mock or fake transcripts.
+    Transcribes media using faster-whisper and assigns multi-speaker diarization labels.
+    Requires faster-whisper and FFmpeg/PyAV. Never generates mock or fake transcripts.
     If Whisper is unavailable or transcription fails, raises RuntimeError to mark the meeting as Failed.
     """
     if not file_bytes or len(file_bytes) == 0:
@@ -62,7 +65,7 @@ def _transcribe_media(file_bytes: Optional[bytes], filename: str) -> List[Dict[s
                 segments.append({
                     "id": str(uuid.uuid4()),
                     "segment_index": idx,
-                    "speaker_label": f"Speaker {(idx % 2) + 1}",
+                    "speaker_label": "Speaker 1",
                     "start_time": round(float(s.start), 2),
                     "end_time": round(float(s.end), 2),
                     "text": text,
@@ -71,6 +74,18 @@ def _transcribe_media(file_bytes: Optional[bytes], filename: str) -> List[Dict[s
 
         if not segments:
             raise RuntimeError("Whisper transcription completed but detected no audible speech in the uploaded recording.")
+
+        speaker_labels, diar_meta = assign_speaker_labels(
+            audio_path=tmp_path,
+            segments=segments,
+            settings_obj=settings,
+        )
+        for seg, spk in zip(segments, speaker_labels):
+            seg["speaker_label"] = spk
+        logger.info(
+            f"Diarization summary for '{filename}': method={diar_meta.get('method')}, "
+            f"speakers={diar_meta.get('num_speakers')}"
+        )
 
         return segments
     except Exception as e:
@@ -373,6 +388,158 @@ Return valid JSON:
     return links, status_updates
 
 
+def _parse_timestamp_seconds(raw_value: Any) -> Optional[float]:
+    """
+    Parses numeric seconds or 'MM:SS' / 'HH:MM:SS' / '124.5s' timestamp strings into non-negative float seconds.
+    Returns None if missing, non-finite, negative, or invalid.
+    """
+    if raw_value is None or isinstance(raw_value, bool):
+        return None
+    if isinstance(raw_value, (int, float)):
+        val = float(raw_value)
+        return round(val, 2) if math.isfinite(val) and val >= 0.0 else None
+
+    text = str(raw_value).strip().lower()
+    if not text or text in ("none", "null", "n/a", "na", "unknown"):
+        return None
+    if text.endswith("s") and ":" not in text:
+        text = text[:-1].strip()
+
+    if ":" in text:
+        parts = text.split(":")
+        if len(parts) not in (2, 3):
+            return None
+        try:
+            nums = [float(p) for p in parts]
+        except ValueError:
+            return None
+        if any(not math.isfinite(n) or n < 0.0 for n in nums):
+            return None
+        if len(nums) == 2:
+            total = nums[0] * 60.0 + nums[1]
+        else:
+            total = nums[0] * 3600.0 + nums[1] * 60.0 + nums[2]
+        return round(total, 2)
+
+    try:
+        val = float(text)
+        return round(val, 2) if math.isfinite(val) and val >= 0.0 else None
+    except ValueError:
+        return None
+
+
+_TOPIC_NOISE_WORDS = _STOPWORDS | {
+    "discussion", "discussed", "meeting", "topic", "topics", "overview",
+    "review", "summary", "team", "session", "regarding", "about",
+}
+
+
+def _ground_topic_time_from_segments(
+    topic_name: str,
+    summary_text: str,
+    segments: List[Dict[str, Any]],
+) -> Optional[float]:
+    """Finds the best-matching transcript segment start_time via keyword overlap."""
+    if not segments:
+        return None
+
+    def _tokenize(text: str) -> set[str]:
+        tokens = re.findall(r"[a-z0-9]+", str(text or "").lower())
+        return {t for t in tokens if len(t) >= 3 and t not in _TOPIC_NOISE_WORDS}
+
+    title_tokens = _tokenize(topic_name)
+    summary_tokens = _tokenize(summary_text)
+    if not title_tokens and not summary_tokens:
+        return None
+
+    best_score = 0
+    best_time: Optional[float] = None
+
+    for seg in sorted(segments, key=lambda s: float(s.get("start_time") or 0.0)):
+        seg_tokens = _tokenize(seg.get("text", ""))
+        if not seg_tokens:
+            continue
+        score = (2 * len(title_tokens & seg_tokens)) + len(summary_tokens & seg_tokens)
+        if score > best_score:
+            ts = _parse_timestamp_seconds(seg.get("start_time"))
+            if ts is not None:
+                best_score = score
+                best_time = ts
+
+    return best_time if best_score > 0 else None
+
+
+def _normalize_topics_with_timestamps(
+    raw_topics: Any,
+    segments: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """
+    Normalizes topic start_time/end_time values and grounds missing or placeholder
+    0.0 timestamps against real transcript segments.
+    """
+    if not isinstance(raw_topics, list):
+        return []
+
+    parsed_starts: List[Optional[float]] = []
+    for item in raw_topics:
+        if isinstance(item, dict):
+            parsed_starts.append(_parse_timestamp_seconds(item.get("start_time")))
+        else:
+            parsed_starts.append(None)
+
+    zero_count = sum(1 for ts in parsed_starts if ts == 0.0)
+    max_end: Optional[float] = None
+    if segments:
+        ends = [
+            float(s.get("end_time") if s.get("end_time") is not None else (s.get("start_time") or 0.0))
+            for s in segments
+        ]
+        if ends:
+            max_end = max(ends)
+
+    normalized: List[Dict[str, Any]] = []
+    for idx, item in enumerate(raw_topics):
+        if isinstance(item, str):
+            item_dict: Dict[str, Any] = {"topic": item, "summary": ""}
+        elif isinstance(item, dict):
+            item_dict = dict(item)
+        else:
+            continue
+
+        topic_name = str(item_dict.get("topic") or f"Topic {idx + 1}").strip()
+        summary_text = str(item_dict.get("summary") or "").strip()
+
+        start_ts = parsed_starts[idx]
+        needs_grounding = start_ts is None or (start_ts == 0.0 and (idx > 0 or zero_count > 1))
+        if needs_grounding:
+            grounded = _ground_topic_time_from_segments(topic_name, summary_text, segments)
+            if grounded is not None:
+                start_ts = grounded
+            elif start_ts == 0.0 and idx > 0:
+                start_ts = None
+
+        if start_ts is not None and max_end is not None:
+            start_ts = round(min(max(0.0, start_ts), max_end), 2)
+
+        end_ts = _parse_timestamp_seconds(item_dict.get("end_time"))
+        if end_ts is not None and max_end is not None:
+            end_ts = round(min(max(0.0, end_ts), max_end), 2)
+        if start_ts is not None and end_ts is not None and end_ts < start_ts:
+            end_ts = start_ts
+
+        normalized_topic: Dict[str, Any] = {
+            **item_dict,
+            "topic": topic_name,
+            "summary": summary_text,
+            "start_time": start_ts,
+        }
+        if end_ts is not None:
+            normalized_topic["end_time"] = end_ts
+        normalized.append(normalized_topic)
+
+    return normalized
+
+
 def _analyze_with_gemini(transcript_text: str, meeting_title: str) -> Dict[str, Any]:
     """
     Calls the real Gemini API via the official google-genai SDK to extract executive summary,
@@ -387,6 +554,7 @@ def _analyze_with_gemini(transcript_text: str, meeting_title: str) -> Dict[str, 
 
     prompt = f"""
 You are an AI meeting analyst. Analyze this meeting recording transcript titled '{meeting_title}'.
+For every topic, decision, and task, extract accurate numeric start_time/end_time/timestamp values in seconds matching the bracketed transcript timestamps (e.g. [Speaker 1 - 46.2s]).
 Transcript:
 {transcript_text}
 
@@ -394,7 +562,14 @@ Return a valid JSON object with the following schema:
 {{
   "executive_summary": "High-level summary of the meeting",
   "key_points": ["Point 1", "Point 2"],
-  "topics": [{{"topic": "Topic Name", "summary": "Summary of discussion"}}],
+  "topics": [
+    {{
+      "topic": "Topic Name",
+      "start_time": 12.5,
+      "end_time": 185.0,
+      "summary": "Summary of discussion"
+    }}
+  ],
   "keywords": ["Keyword1", "Keyword2"],
   "decisions": [
     {{
@@ -461,12 +636,12 @@ def run_processing_pipeline(
             jwt_token=jwt_token
         )
 
-        # Step 2: Transcribing via real Whisper (never mock)
+        # Step 2: Transcribing & Speaker Diarization
         db_service.update_processing_job(
             meeting_id,
             stage="transcribing",
             progress_percent=40,
-            status_message="Running speech-to-text transcription via Whisper",
+            status_message="Running speech-to-text transcription and speaker diarization",
             jwt_token=jwt_token
         )
         segments = _transcribe_media(file_bytes, filename)
@@ -484,6 +659,10 @@ def run_processing_pipeline(
 
         full_transcript_text = "\n".join(f"[{s['speaker_label']} - {s['start_time']}s]: {s['text']}" for s in segments)
         gemini_result = _analyze_with_gemini(full_transcript_text, title)
+        normalized_topics = _normalize_topics_with_timestamps(
+            gemini_result.get("topics", []),
+            segments,
+        )
 
         now_iso = datetime.now(timezone.utc).isoformat()
         summary = {
@@ -491,7 +670,7 @@ def run_processing_pipeline(
             "meeting_id": meeting_id,
             "executive_summary": gemini_result.get("executive_summary", f"Executive summary for {title}"),
             "key_points": gemini_result.get("key_points", []),
-            "topics": gemini_result.get("topics", []),
+            "topics": normalized_topics,
             "keywords": gemini_result.get("keywords", []),
             "model_version": settings.GEMINI_MODEL,
             "created_at": now_iso

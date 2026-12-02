@@ -11,6 +11,7 @@ import {
   AlertTriangle
 } from 'lucide-react';
 import { assistantService } from '../services/assistantService';
+import { buildCitationMeetingUrl, formatCitationTimestamp } from '../components/audio/audioPlayerUtils';
 
 const WELCOME_MESSAGE = {
   id: 'init-msg',
@@ -97,11 +98,22 @@ export default function AssistantPage({ workspaceId, onNavigateMeeting }) {
     }
   };
 
-  const handleMeetingClick = (meetingId) => {
+  const handleMeetingClick = (citation) => {
+    const meetingId = citation?.meeting_id;
+    if (!meetingId || !String(meetingId).trim()) return;
     if (onNavigateMeeting) {
-      onNavigateMeeting(meetingId);
-    } else if (meetingId) {
-      navigate(`/meetings/${meetingId}`);
+      onNavigateMeeting(meetingId, citation);
+    } else {
+      const targetUrl = buildCitationMeetingUrl(meetingId, citation);
+      if (targetUrl) {
+        navigate(targetUrl, {
+          state: {
+            quote: citation.quote || '',
+            segmentId: citation.segment_id || null,
+            deepLinkAt: Date.now(),
+          },
+        });
+      }
     }
   };
 
@@ -258,26 +270,31 @@ export default function AssistantPage({ workspaceId, onNavigateMeeting }) {
                   </div>
 
                   <div className="grid grid-cols-1 gap-2">
-                    {msg.citations.map((cite, cIdx) => (
+                    {msg.citations.map((cite, cIdx) => {
+                      const canOpen = Boolean(cite?.meeting_id && String(cite.meeting_id).trim());
+                      return (
                       <div
                         key={cIdx}
-                        onClick={() => handleMeetingClick(cite.meeting_id)}
-                        className="p-2.5 rounded-xl bg-navy-950/80 border border-navy-800 hover:border-brand-purple/50 transition cursor-pointer space-y-1 group"
+                        onClick={() => canOpen && handleMeetingClick(cite)}
+                        className={`p-2.5 rounded-xl bg-navy-950/80 border border-navy-800 space-y-1 group transition ${
+                          canOpen ? 'hover:border-brand-purple/50 cursor-pointer' : 'opacity-75 cursor-default'
+                        }`}
                       >
                         <div className="flex items-center justify-between text-[11px] text-brand-glow">
                           <span className="font-semibold group-hover:text-white transition">
-                            {cite.meeting_title}
+                            {cite.meeting_title || 'Meeting Recording'}
                           </span>
                           <span className="font-mono flex items-center gap-1 text-slate-400">
                             <Clock size={11} />
-                            {Math.floor(cite.timestamp / 60)}:{(cite.timestamp % 60).toString().padStart(2, '0')}s
+                            {formatCitationTimestamp(cite.timestamp)}
                           </span>
                         </div>
                         <p className="text-[11px] text-slate-300 italic font-mono line-clamp-2">
                           "{cite.quote}"
                         </p>
                       </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 </div>
               )}

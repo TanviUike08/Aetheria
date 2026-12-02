@@ -1,18 +1,57 @@
-import React, { useState } from 'react';
-import { Search, PlayCircle, Clock } from 'lucide-react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
+import { Search, PlayCircle, Clock, Sparkles } from 'lucide-react';
+import { findMatchingTranscriptSegment } from '../audio/audioPlayerUtils';
 
 function formatTimestamp(seconds) {
-  const mins = Math.floor(seconds / 60);
-  const secs = Math.floor(seconds % 60);
+  const num = Number(seconds);
+  if (!Number.isFinite(num) || num < 0) return '00:00';
+  const mins = Math.floor(num / 60);
+  const secs = Math.floor(num % 60);
   return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
 }
 
-export default function TranscriptViewer({ segments = [], currentTime = 0, onSeek }) {
+export default function TranscriptViewer({
+  segments = [],
+  currentTime = 0,
+  onSeek,
+  citedSegmentId = null,
+  citedTimestamp = null,
+  citedQuote = '',
+  deepLinkKey = ''
+}) {
   const [searchQuery, setSearchQuery] = useState('');
+  const segmentRefs = useRef({});
+  const lastScrolledKeyRef = useRef('');
+
+  const matchedCitedSegment = useMemo(() => {
+    if (citedSegmentId === null && citedTimestamp === null && !citedQuote) {
+      return null;
+    }
+    return findMatchingTranscriptSegment(segments, {
+      segmentId: citedSegmentId,
+      timestamp: citedTimestamp,
+      quote: citedQuote,
+    });
+  }, [segments, citedSegmentId, citedTimestamp, citedQuote]);
+
+  const citedKey = matchedCitedSegment
+    ? String(matchedCitedSegment.id ?? matchedCitedSegment.segment_index ?? '')
+    : null;
+
+  useEffect(() => {
+    if (!citedKey) return;
+    const scrollToken = `${deepLinkKey}|${citedKey}`;
+    if (lastScrolledKeyRef.current === scrollToken) return;
+    const targetEl = segmentRefs.current[citedKey];
+    if (targetEl && typeof targetEl.scrollIntoView === 'function') {
+      lastScrolledKeyRef.current = scrollToken;
+      targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  }, [citedKey, deepLinkKey]);
 
   const filteredSegments = segments.filter((seg) =>
-    seg.text.toLowerCase().includes(searchQuery.toLowerCase()) ||
-    seg.speaker_label.toLowerCase().includes(searchQuery.toLowerCase())
+    String(seg.text || '').toLowerCase().includes(searchQuery.toLowerCase()) ||
+    String(seg.speaker_label || '').toLowerCase().includes(searchQuery.toLowerCase())
   );
 
   return (
@@ -44,40 +83,61 @@ export default function TranscriptViewer({ segments = [], currentTime = 0, onSee
       <div className="space-y-3 max-h-[500px] overflow-y-auto pr-1">
         {filteredSegments.length === 0 ? (
           <div className="py-12 text-center text-xs text-slate-500">
-            No transcript segments match your search query.
+            {segments.length === 0
+              ? 'No transcript segments are available for this meeting yet.'
+              : 'No transcript segments match your search query.'}
           </div>
         ) : (
-          filteredSegments.map((seg) => {
+          filteredSegments.map((seg, idx) => {
+            const segKey = String(seg.id ?? seg.segment_index ?? idx);
             const isActive = currentTime >= seg.start_time && currentTime <= seg.end_time;
+            const isCited = Boolean(citedKey && segKey === citedKey);
             return (
               <div
-                key={seg.id || seg.segment_index}
+                key={segKey}
+                ref={(el) => {
+                  if (el) {
+                    segmentRefs.current[segKey] = el;
+                  } else {
+                    delete segmentRefs.current[segKey];
+                  }
+                }}
                 onClick={() => onSeek && onSeek(seg.start_time)}
                 className={`p-3.5 rounded-xl transition-all duration-200 cursor-pointer group flex items-start gap-3.5 border ${
-                  isActive
-                    ? 'bg-navy-850 border-brand-glow shadow-glow-sm'
-                    : 'bg-navy-900/60 border-navy-850 hover:bg-navy-850 hover:border-brand-purple/40'
+                  isCited
+                    ? 'bg-brand-violet/15 border-brand-glow shadow-glow-sm ring-1 ring-brand-purple/40'
+                    : isActive
+                      ? 'bg-navy-850 border-brand-glow shadow-glow-sm'
+                      : 'bg-navy-900/60 border-navy-850 hover:bg-navy-850 hover:border-brand-purple/40'
                 }`}
               >
                 {/* Speaker Avatar / Initials */}
                 <div className="w-8 h-8 rounded-full bg-navy-800 border border-brand-purple/30 flex items-center justify-center text-xs font-bold text-brand-glow shrink-0 mt-0.5">
-                  {seg.speaker_label.split(' ').map((n) => n[0]).join('').slice(0, 2)}
+                  {String(seg.speaker_label || 'S').split(' ').map((n) => n[0]).join('').slice(0, 2)}
                 </div>
 
                 {/* Content */}
                 <div className="flex-1 min-w-0">
                   <div className="flex items-center justify-between gap-2 mb-1">
-                    <span className="text-xs font-semibold text-slate-200">
-                      {seg.speaker_label}
-                    </span>
-                    <span className="inline-flex items-center gap-1 text-[11px] font-mono text-slate-400 group-hover:text-brand-glow transition">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="text-xs font-semibold text-slate-200 truncate">
+                        {seg.speaker_label || 'Speaker'}
+                      </span>
+                      {isCited && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-brand-purple/25 border border-brand-glow/40 text-[10px] font-mono text-brand-glow shrink-0">
+                          <Sparkles size={10} />
+                          <span>Cited Moment</span>
+                        </span>
+                      )}
+                    </div>
+                    <span className="inline-flex items-center gap-1 text-[11px] font-mono text-slate-400 group-hover:text-brand-glow transition shrink-0">
                       <Clock size={11} />
                       <span>{formatTimestamp(seg.start_time)} - {formatTimestamp(seg.end_time)}</span>
                       <PlayCircle size={13} className="ml-0.5 opacity-0 group-hover:opacity-100 transition" />
                     </span>
                   </div>
 
-                  <p className={`text-xs leading-relaxed ${isActive ? 'text-white font-medium' : 'text-slate-300'}`}>
+                  <p className={`text-xs leading-relaxed ${isActive || isCited ? 'text-white font-medium' : 'text-slate-300'}`}>
                     {seg.text}
                   </p>
                 </div>

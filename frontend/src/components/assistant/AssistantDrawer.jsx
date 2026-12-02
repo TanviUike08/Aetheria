@@ -9,6 +9,7 @@ import {
   AlertTriangle
 } from 'lucide-react';
 import { assistantService } from '../../services/assistantService';
+import { buildCitationMeetingUrl, formatCitationTimestamp } from '../audio/audioPlayerUtils';
 
 const WELCOME_DRAWER_MESSAGE = {
   id: 'welcome',
@@ -89,11 +90,22 @@ export default function AssistantDrawer({ workspaceId, isOpen, onClose, onNaviga
     }
   };
 
-  const handleMeetingClick = (meetingId) => {
+  const handleMeetingClick = (citation) => {
+    const meetingId = citation?.meeting_id;
+    if (!meetingId || !String(meetingId).trim()) return;
     if (onNavigateMeeting) {
-      onNavigateMeeting(meetingId);
-    } else if (meetingId) {
-      navigate(`/meetings/${meetingId}`);
+      onNavigateMeeting(meetingId, citation);
+    } else {
+      const targetUrl = buildCitationMeetingUrl(meetingId, citation);
+      if (targetUrl) {
+        navigate(targetUrl, {
+          state: {
+            quote: citation.quote || '',
+            segmentId: citation.segment_id || null,
+            deepLinkAt: Date.now(),
+          },
+        });
+      }
     }
     if (onClose) onClose();
   };
@@ -257,25 +269,30 @@ export default function AssistantDrawer({ workspaceId, isOpen, onClose, onNaviga
                     <span className="text-[10px] uppercase font-bold text-brand-glow font-mono block">
                       Sources ({m.citations.length})
                     </span>
-                    {m.citations.map((c, i) => (
+                    {m.citations.map((c, i) => {
+                      const canOpen = Boolean(c?.meeting_id && String(c.meeting_id).trim());
+                      return (
                       <div
                         key={i}
-                        onClick={() => handleMeetingClick(c.meeting_id)}
-                        className="p-2 rounded-lg bg-navy-900/90 border border-navy-800 hover:border-brand-purple/40 cursor-pointer transition text-[11px] group"
+                        onClick={() => canOpen && handleMeetingClick(c)}
+                        className={`p-2 rounded-lg bg-navy-900/90 border border-navy-800 transition text-[11px] group ${
+                          canOpen ? 'hover:border-brand-purple/40 cursor-pointer' : 'opacity-75 cursor-default'
+                        }`}
                       >
                         <div className="flex items-center justify-between text-brand-glow">
                           <span className="font-semibold group-hover:text-white transition">
-                            {c.meeting_title}
+                            {c.meeting_title || 'Meeting Recording'}
                           </span>
                           <span className="font-mono text-[10px] text-slate-400">
-                            @{Math.floor(c.timestamp / 60)}:{(c.timestamp % 60).toString().padStart(2, '0')}s
+                            @{formatCitationTimestamp(c.timestamp)}
                           </span>
                         </div>
                         <p className="text-[10px] text-slate-300 italic font-mono mt-0.5 line-clamp-2">
                           "{c.quote}"
                         </p>
                       </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>

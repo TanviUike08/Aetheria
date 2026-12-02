@@ -5,6 +5,96 @@ export function formatTime(seconds) {
   return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
 }
 
+export function parseValidTimestamp(raw) {
+  if (raw === null || raw === undefined || typeof raw === 'boolean') return null;
+  if (typeof raw === 'string' && raw.trim() === '') return null;
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num < 0) return null;
+  return num;
+}
+
+export function formatCitationTimestamp(raw) {
+  const valid = parseValidTimestamp(raw);
+  if (valid === null) return '--:--';
+  return formatTime(valid);
+}
+
+export function buildCitationMeetingUrl(meetingIdOrCitation, maybeCitation = null) {
+  const citation =
+    typeof meetingIdOrCitation === 'object' && meetingIdOrCitation !== null
+      ? meetingIdOrCitation
+      : maybeCitation;
+  const rawMeetingId =
+    typeof meetingIdOrCitation === 'string'
+      ? meetingIdOrCitation
+      : meetingIdOrCitation?.meeting_id;
+
+  const cleanMeetingId = String(rawMeetingId || '').trim();
+  if (!cleanMeetingId) return null;
+
+  const params = new URLSearchParams({ tab: 'transcript' });
+  const validTs = parseValidTimestamp(citation?.timestamp);
+  if (validTs !== null) {
+    params.set('t', String(Number(validTs.toFixed(2))));
+  }
+  if (citation?.segment_id) {
+    params.set('seg', String(citation.segment_id));
+  }
+  return `/meetings/${encodeURIComponent(cleanMeetingId)}?${params.toString()}`;
+}
+
+export function findMatchingTranscriptSegment(
+  segments = [],
+  { segmentId = null, timestamp = null, quote = '' } = {}
+) {
+  if (!Array.isArray(segments) || segments.length === 0) return null;
+
+  if (segmentId) {
+    const byId = segments.find((seg) => seg?.id && String(seg.id) === String(segmentId));
+    if (byId) return byId;
+  }
+
+  const validTs = parseValidTimestamp(timestamp);
+  if (validTs !== null) {
+    const inInterval = segments.find((seg) => {
+      const start = Number(seg?.start_time);
+      const end = Number(seg?.end_time);
+      return Number.isFinite(start) && Number.isFinite(end) && validTs >= start - 0.25 && validTs <= end + 0.25;
+    });
+    if (inInterval) return inInterval;
+  }
+
+  const normalizedQuote = String(quote || '').trim().toLowerCase();
+  if (normalizedQuote.length >= 4) {
+    const byQuote = segments.find((seg) =>
+      String(seg?.text || '').toLowerCase().includes(normalizedQuote)
+    );
+    if (byQuote) return byQuote;
+  }
+
+  if (validTs !== null) {
+    let closestSeg = null;
+    let minDistance = Infinity;
+    for (const seg of segments) {
+      const start = Number(seg?.start_time);
+      const end = Number(seg?.end_time);
+      if (!Number.isFinite(start)) continue;
+      const effectiveEnd = Number.isFinite(end) ? Math.max(start, end) : start;
+      const dist =
+        validTs < start ? start - validTs : validTs > effectiveEnd ? validTs - effectiveEnd : 0;
+      if (dist < minDistance) {
+        minDistance = dist;
+        closestSeg = seg;
+      }
+    }
+    if (closestSeg && minDistance <= 3.0) {
+      return closestSeg;
+    }
+  }
+
+  return null;
+}
+
 export function describeMediaError(mediaError) {
   if (!mediaError) {
     return 'Audio file could not be loaded from storage.';

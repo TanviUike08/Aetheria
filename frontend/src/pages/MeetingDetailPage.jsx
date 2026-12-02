@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { useParams, useNavigate } from 'react-router-dom';
+import { useParams, useNavigate, useSearchParams, useLocation } from 'react-router-dom';
 import {
   Clock,
   Calendar,
@@ -13,25 +13,35 @@ import {
   ArrowLeft,
   AlertTriangle,
   Trash2,
-  Edit3
+  Edit3,
+  Plus,
+  X
 } from 'lucide-react';
 import AudioPlayer from '../components/audio/AudioPlayer';
+import { parseValidTimestamp, formatCitationTimestamp } from '../components/audio/audioPlayerUtils';
 import TranscriptViewer from '../components/transcript/TranscriptViewer';
 import StatusBadge from '../components/common/StatusBadge';
 import Modal from '../components/common/Modal';
+import TaskFormModal from '../components/tasks/TaskFormModal';
 import { meetingService } from '../services/meetingService';
+import { taskService } from '../services/taskService';
 
 export default function MeetingDetailPage({
   meetingId,
   tasks: workspaceTasks = [],
   onBack,
   onVerifyTask,
+  onCreateTask,
+  onUpdateTask,
+  onDeleteTask,
   onDeleteMeeting,
   onUpdateMeeting,
   onMeetingUpdated
 }) {
   const params = useParams();
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const location = useLocation();
   const effectiveMeetingId = meetingId || params?.id;
 
   const [meeting, setMeeting] = useState(null);
@@ -47,7 +57,20 @@ export default function MeetingDetailPage({
   const [editForm, setEditForm] = useState({ title: '', description: '' });
   const [savingEdit, setSavingEdit] = useState(false);
   const [editError, setEditError] = useState('');
+  const [taskModalState, setTaskModalState] = useState({ open: false, mode: 'create', task: null });
+  const [confirmDeleteTask, setConfirmDeleteTask] = useState(null);
+  const [deletingTask, setDeletingTask] = useState(false);
+  const [deleteTaskError, setDeleteTaskError] = useState('');
+  const [taskFeedback, setTaskFeedback] = useState(null);
+  const [citedContext, setCitedContext] = useState({
+    segmentId: null,
+    timestamp: null,
+    quote: '',
+    key: '',
+  });
+  const [deepLinkNotice, setDeepLinkNotice] = useState('');
   const audioPlayerRef = useRef(null);
+  const lastDeepLinkRef = useRef('');
 
   useEffect(() => {
     async function fetchDetail() {
@@ -73,6 +96,100 @@ export default function MeetingDetailPage({
     }
     fetchDetail();
   }, [effectiveMeetingId]);
+
+  // Deep-link synchronization from citation URL query params (?tab=transcript&t=...&seg=...)
+  const requestedTab = searchParams.get('tab');
+  const rawTimestampParam = searchParams.get('t');
+  const requestedSegmentId = searchParams.get('seg') || location.state?.segmentId || null;
+  const requestedQuote = location.state?.quote || '';
+  const deepLinkTriggeredAt = location.state?.deepLinkAt || '';
+
+  useEffect(() => {
+    if (!meeting || !effectiveMeetingId || String(meeting.id) !== String(effectiveMeetingId)) {
+      return;
+    }
+
+    const hasDeepLink =
+      Boolean(requestedTab) ||
+      rawTimestampParam !== null ||
+      Boolean(requestedSegmentId) ||
+      Boolean(requestedQuote);
+
+    if (!hasDeepLink) {
+      return;
+    }
+
+    const token = `${meeting.id}|${requestedTab || ''}|${rawTimestampParam ?? ''}|${requestedSegmentId || ''}|${requestedQuote}|${deepLinkTriggeredAt}`;
+    if (lastDeepLinkRef.current === token) {
+      return;
+    }
+    lastDeepLinkRef.current = token;
+
+    const validTabs = ['summary', 'transcript', 'decisions', 'tasks'];
+    setActiveTab(validTabs.includes(requestedTab) ? requestedTab : 'transcript');
+
+    const parsedTs = parseValidTimestamp(rawTimestampParam);
+    if (rawTimestampParam !== null && parsedTs === null) {
+      setIsPlaying(false);
+      setCurrentTime(0);
+      setDeepLinkNotice('Invalid citation timestamp provided; showing transcript from the start.');
+      setCitedContext({
+        segmentId: requestedSegmentId,
+        timestamp: null,
+        quote: requestedQuote,
+        key: token,
+      });
+      return;
+    }
+
+    const knownDur = Number(meeting.duration_seconds);
+    const targetTs =
+      parsedTs !== null
+        ? Number.isFinite(knownDur) && knownDur > 0
+          ? Math.min(knownDur, parsedTs)
+          : parsedTs
+        : null;
+
+    setIsPlaying(false); // Never auto-play audio on deep-link arrival
+    if (targetTs !== null) {
+      setCurrentTime(targetTs);
+      if (audioPlayerRef.current && typeof audioPlayerRef.current.seekTo === 'function') {
+        audioPlayerRef.current.seekTo(targetTs);
+      }
+    }
+
+    const hasTranscript = Array.isArray(meeting.transcript) && meeting.transcript.length > 0;
+    if (!meeting.media_url && !hasTranscript) {
+      setDeepLinkNotice(
+        'Opened cited meeting, but audio recording and transcript segments are not available yet.'
+      );
+    } else if (!meeting.media_url && targetTs !== null) {
+      setDeepLinkNotice(
+        `Positioned timeline at ${formatCitationTimestamp(targetTs)} (no audio recording attached).`
+      );
+    } else if (!hasTranscript) {
+      setDeepLinkNotice(
+        'Positioned audio at cited timestamp; transcript segments are unavailable for highlighting.'
+      );
+    } else {
+      setDeepLinkNotice('');
+    }
+
+    setCitedContext({
+      segmentId: requestedSegmentId,
+      timestamp: targetTs,
+      quote: requestedQuote,
+      key: token,
+    });
+  }, [
+    meeting,
+    effectiveMeetingId,
+    requestedTab,
+    rawTimestampParam,
+    requestedSegmentId,
+    requestedQuote,
+    deepLinkTriggeredAt,
+  ]);
 
   // Poll every 3 seconds while meeting is uploaded or processing, clean up on unmount or finish
   const meetingStatus = meeting?.status;
@@ -137,6 +254,72 @@ export default function MeetingDetailPage({
       setEditError(err?.response?.data?.detail || err?.message || 'Failed to update meeting.');
     } finally {
       setSavingEdit(false);
+    }
+  };
+
+  const handleTaskFormSubmit = async (payload) => {
+    if (!meeting) return;
+    if (taskModalState.mode === 'edit' && taskModalState.task) {
+      const targetId = taskModalState.task.id;
+      const updated = onUpdateTask
+        ? await onUpdateTask(targetId, payload)
+        : await taskService.updateTask(targetId, payload);
+      const merged = { ...taskModalState.task, ...(updated || payload) };
+      setMeeting((prev) =>
+        prev
+          ? {
+              ...prev,
+              tasks: (prev.tasks || []).map((t) => (t.id === targetId ? merged : t)),
+            }
+          : prev
+      );
+      setTaskFeedback({ type: 'success', message: 'Action item updated.' });
+    } else {
+      const createPayload = { ...payload, meeting_id: meeting.id };
+      const created = onCreateTask
+        ? await onCreateTask(createPayload)
+        : await taskService.createTask(createPayload);
+      if (created) {
+        setMeeting((prev) =>
+          prev
+            ? {
+                ...prev,
+                tasks: [created, ...(prev.tasks || []).filter((t) => t.id !== created.id)],
+              }
+            : prev
+        );
+      }
+      setTaskFeedback({ type: 'success', message: 'Action item added to this meeting.' });
+    }
+  };
+
+  const handleDeleteTaskConfirm = async () => {
+    if (!confirmDeleteTask) return;
+    setDeletingTask(true);
+    setDeleteTaskError('');
+    try {
+      if (onDeleteTask) {
+        await onDeleteTask(confirmDeleteTask.id);
+      } else {
+        await taskService.deleteTask(confirmDeleteTask.id);
+      }
+      setMeeting((prev) =>
+        prev
+          ? {
+              ...prev,
+              tasks: (prev.tasks || []).filter((t) => t.id !== confirmDeleteTask.id),
+            }
+          : prev
+      );
+      setTaskFeedback({
+        type: 'success',
+        message: `Deleted "${confirmDeleteTask.title}".`,
+      });
+      setConfirmDeleteTask(null);
+    } catch (err) {
+      setDeleteTaskError(err?.response?.data?.detail || err?.message || 'Failed to delete action item.');
+    } finally {
+      setDeletingTask(false);
     }
   };
 
@@ -287,6 +470,22 @@ export default function MeetingDetailPage({
         </div>
       )}
 
+      {deepLinkNotice && (
+        <div className="flex items-center justify-between gap-3 p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-200 text-xs">
+          <div className="flex items-center gap-2">
+            <AlertCircle size={15} className="shrink-0 text-amber-400" />
+            <span>{deepLinkNotice}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setDeepLinkNotice('')}
+            className="text-amber-200/80 hover:text-white transition font-medium"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
       {deleteError && (
         <div className="flex items-center justify-between gap-3 p-3.5 rounded-xl bg-red-500/10 border border-red-500/30 text-red-300 text-xs">
           <div className="flex items-center gap-2">
@@ -411,25 +610,46 @@ export default function MeetingDetailPage({
             <h3 className="text-sm font-bold text-white">Discussion Topics</h3>
             <div className="space-y-2.5">
               {(meeting.summary?.topics && meeting.summary.topics.length > 0) ? (
-                meeting.summary.topics.map((t, idx) => (
-                  <div
-                    key={idx}
-                    onClick={() => handleSeek(t.start_time || 0)}
-                    className="p-3 rounded-xl bg-navy-900/60 border border-navy-800 hover:border-brand-purple/40 transition cursor-pointer group"
-                  >
-                    <div className="flex items-center justify-between text-xs">
-                      <span className="font-semibold text-slate-200 group-hover:text-brand-glow transition">
-                        {t.topic}
-                      </span>
-                      <span className="text-[10px] font-mono text-slate-400">
-                        {Math.floor((t.start_time || 0) / 60)}:{((t.start_time || 0) % 60).toString().padStart(2, '0')}s
-                      </span>
+                meeting.summary.topics.map((t, idx) => {
+                  const topicLabel = typeof t === 'string' ? t : (t?.topic || `Topic ${idx + 1}`);
+                  const topicSummary = typeof t === 'string' ? '' : (t?.summary || '');
+                  const topicStart = typeof t === 'object' && t !== null ? parseValidTimestamp(t.start_time) : null;
+                  const hasValidTimestamp = topicStart !== null;
+                  return (
+                    <div
+                      key={idx}
+                      onClick={() => {
+                        if (hasValidTimestamp) handleSeek(topicStart);
+                      }}
+                      className={`p-3 rounded-xl bg-navy-900/60 border border-navy-800 transition group ${
+                        hasValidTimestamp
+                          ? 'hover:border-brand-purple/40 cursor-pointer'
+                          : 'cursor-default'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <span
+                          className={`font-semibold text-slate-200 transition ${
+                            hasValidTimestamp ? 'group-hover:text-brand-glow' : ''
+                          }`}
+                        >
+                          {topicLabel}
+                        </span>
+                        <span
+                          className="text-[10px] font-mono text-slate-400 shrink-0"
+                          title={hasValidTimestamp ? 'Jump to topic timestamp' : 'Timestamp unavailable'}
+                        >
+                          {hasValidTimestamp ? formatCitationTimestamp(topicStart) : '—'}
+                        </span>
+                      </div>
+                      {topicSummary && (
+                        <p className="text-[11px] text-slate-400 mt-1 line-clamp-2">
+                          {topicSummary}
+                        </p>
+                      )}
                     </div>
-                    <p className="text-[11px] text-slate-400 mt-1 line-clamp-2">
-                      {t.summary}
-                    </p>
-                  </div>
-                ))
+                  );
+                })
               ) : (
                 <p className="text-xs text-slate-500 italic">No topic timestamps generated.</p>
               )}
@@ -444,6 +664,10 @@ export default function MeetingDetailPage({
           segments={meeting.transcript || []}
           currentTime={currentTime}
           onSeek={handleSeek}
+          citedSegmentId={citedContext.segmentId}
+          citedTimestamp={citedContext.timestamp}
+          citedQuote={citedContext.quote}
+          deepLinkKey={citedContext.key}
         />
       )}
 
@@ -501,47 +725,117 @@ export default function MeetingDetailPage({
       )}
 
       {/* 4. Action Items */}
-      {activeTab === 'tasks' && (
+      {activeTab === 'tasks' && (() => {
+        const wsTaskMap = new Map(
+          workspaceTasks
+            .filter((wt) => String(wt.meeting_id) === String(meeting.id))
+            .map((wt) => [String(wt.id), wt])
+        );
+        const mergedTasks = (meeting.tasks || []).map(
+          (rawTask) => wsTaskMap.get(String(rawTask.id)) || rawTask
+        );
+        const seenIds = new Set(mergedTasks.map((t) => String(t.id)));
+        workspaceTasks.forEach((wt) => {
+          if (String(wt.meeting_id) === String(meeting.id) && !seenIds.has(String(wt.id))) {
+            mergedTasks.unshift(wt);
+          }
+        });
+
+        return (
         <div className="space-y-4">
-          <div className="flex items-center justify-between">
-            <h3 className="text-sm font-bold text-white">
-              Extracted Action Items
-            </h3>
-            <span className="text-xs text-slate-400 font-mono">
-              Unverified items are marked for confirmation
-            </span>
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-bold text-white">
+                Extracted &amp; Manual Action Items ({mergedTasks.length})
+              </h3>
+              <span className="text-xs text-slate-400 font-mono">
+                Unverified items are marked for confirmation
+              </span>
+            </div>
+
+            <button
+              type="button"
+              onClick={() =>
+                setTaskModalState({ open: true, mode: 'create', task: null })
+              }
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-brand-purple hover:bg-brand-violet text-xs font-semibold text-white shadow-glow-sm transition self-start sm:self-auto"
+            >
+              <Plus size={14} />
+              <span>Add Action Item</span>
+            </button>
           </div>
 
-          {(!meeting.tasks || meeting.tasks.length === 0) ? (
-            <div className="glass-panel rounded-xl p-8 text-center text-xs text-slate-400 border border-navy-800">
-              No action items were identified in this meeting recording.
+          {taskFeedback && (
+            <div
+              className={`p-3 rounded-xl border flex items-center justify-between gap-2 text-xs ${
+                taskFeedback.type === 'error'
+                  ? 'bg-rose-500/10 border-rose-500/30 text-rose-200'
+                  : 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200'
+              }`}
+            >
+              <span>{taskFeedback.message}</span>
+              <button
+                type="button"
+                onClick={() => setTaskFeedback(null)}
+                className="p-1 rounded hover:bg-white/10"
+                aria-label="Dismiss notification"
+              >
+                <X size={13} />
+              </button>
+            </div>
+          )}
+
+          {mergedTasks.length === 0 ? (
+            <div className="glass-panel rounded-xl p-8 text-center text-xs text-slate-400 border border-navy-800 space-y-3">
+              <p>No action items found for this meeting yet.</p>
+              <button
+                type="button"
+                onClick={() =>
+                  setTaskModalState({ open: true, mode: 'create', task: null })
+                }
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-navy-900 border border-brand-purple/40 text-brand-glow hover:text-white transition"
+              >
+                <Plus size={13} />
+                <span>Create First Action Item</span>
+              </button>
             </div>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              {meeting.tasks.map((rawTask) => {
-                const task = workspaceTasks.find((wt) => wt.id === rawTask.id) || rawTask;
-                return (
+              {mergedTasks.map((task) => (
                 <div
                   key={task.id}
                   className="glass-panel rounded-xl p-5 border border-navy-800 hover:border-brand-purple/30 transition space-y-3"
                 >
                   <div className="flex items-start justify-between gap-2">
-                    <h4 className="text-xs font-bold text-white leading-snug">
-                      {task.title}
-                    </h4>
+                    <div className="space-y-1">
+                      <span className="inline-block text-[10px] uppercase font-mono font-bold px-2 py-0.5 rounded bg-navy-900 text-brand-glow border border-brand-purple/30">
+                        {task.priority || 'medium'}
+                      </span>
+                      <h4 className="text-xs font-bold text-white leading-snug">
+                        {task.title}
+                      </h4>
+                    </div>
                     <StatusBadge status={task.status} />
                   </div>
 
-                  <p className="text-xs text-slate-300">
-                    {task.description}
-                  </p>
+                  {task.description && (
+                    <p className="text-xs text-slate-300">
+                      {task.description}
+                    </p>
+                  )}
+
+                  {task.quote_text && (
+                    <div className="p-2 rounded bg-navy-950 border-l-2 border-brand-purple text-[11px] text-slate-400 italic font-mono line-clamp-2">
+                      &ldquo;{task.quote_text}&rdquo;
+                    </div>
+                  )}
 
                   <div className="flex items-center justify-between text-xs text-slate-400 pt-2 border-t border-navy-800">
                     <span>Owner: <strong className="text-slate-200">{task.assigned_to_name || 'Unassigned'}</strong></span>
                     <span>Due: <strong className="text-slate-200">{task.due_date || 'No Date'}</strong></span>
                   </div>
 
-                  <div className="flex items-center justify-between pt-1">
+                  <div className="flex items-center justify-between gap-2 pt-1">
                     {task.is_confirmed ? (
                       <span className="flex items-center gap-1 text-xs text-emerald-400 font-medium">
                         <ShieldCheck size={14} />
@@ -549,6 +843,7 @@ export default function MeetingDetailPage({
                       </span>
                     ) : (
                       <button
+                        type="button"
                         onClick={() => onVerifyTask && onVerifyTask(task)}
                         className="flex items-center gap-1 px-3 py-1 rounded-lg bg-amber-500/10 border border-amber-500/30 text-amber-300 text-xs font-medium hover:bg-amber-500/20 transition"
                       >
@@ -556,14 +851,40 @@ export default function MeetingDetailPage({
                         <span>Verify Commitment</span>
                       </button>
                     )}
+
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setTaskModalState({ open: true, mode: 'edit', task })
+                        }
+                        title="Edit action item"
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-navy-900 hover:bg-navy-800 border border-navy-700 text-slate-300 hover:text-white text-xs transition"
+                      >
+                        <Edit3 size={12} />
+                        <span>Edit</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDeleteTaskError('');
+                          setConfirmDeleteTask(task);
+                        }}
+                        title="Delete action item"
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/30 text-rose-300 text-xs transition"
+                      >
+                        <Trash2 size={12} />
+                        <span>Delete</span>
+                      </button>
+                    </div>
                   </div>
                 </div>
-                );
-              })}
+              ))}
             </div>
           )}
         </div>
-      )}
+        );
+      })()}
 
       <Modal
         isOpen={confirmDeleteOpen}
@@ -696,6 +1017,62 @@ export default function MeetingDetailPage({
             </button>
           </div>
         </form>
+      </Modal>
+
+      <TaskFormModal
+        isOpen={taskModalState.open}
+        onClose={() =>
+          setTaskModalState({ open: false, mode: 'create', task: null })
+        }
+        mode={taskModalState.mode}
+        initialTask={taskModalState.task}
+        meetings={[meeting]}
+        fixedMeetingId={meeting.id}
+        onSubmit={handleTaskFormSubmit}
+      />
+
+      <Modal
+        isOpen={Boolean(confirmDeleteTask)}
+        onClose={() => !deletingTask && setConfirmDeleteTask(null)}
+        title="Delete Action Item"
+        subtitle="Remove this commitment permanently from the meeting and workspace tracker."
+        maxWidth="max-w-md"
+      >
+        <div className="space-y-4">
+          <div className="p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/20 text-xs text-rose-200 leading-relaxed">
+            Are you sure you want to delete{' '}
+            <span className="font-semibold text-white">
+              {confirmDeleteTask?.title || 'this action item'}
+            </span>
+            ? This action cannot be undone.
+          </div>
+
+          {deleteTaskError && (
+            <div className="p-3 rounded-lg bg-rose-500/15 border border-rose-500/30 text-xs text-rose-300">
+              {deleteTaskError}
+            </div>
+          )}
+
+          <div className="flex items-center justify-end gap-2 pt-2 border-t border-navy-800">
+            <button
+              type="button"
+              onClick={() => setConfirmDeleteTask(null)}
+              disabled={deletingTask}
+              className="px-4 py-2 rounded-lg bg-navy-850 hover:bg-navy-800 text-xs text-slate-300 transition disabled:opacity-50"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              onClick={handleDeleteTaskConfirm}
+              disabled={deletingTask}
+              className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-xs font-semibold text-white transition disabled:opacity-50"
+            >
+              <Trash2 size={13} />
+              <span>{deletingTask ? 'Deleting...' : 'Delete Action Item'}</span>
+            </button>
+          </div>
+        </div>
       </Modal>
     </div>
   );

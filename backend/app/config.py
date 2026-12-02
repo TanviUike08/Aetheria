@@ -40,7 +40,10 @@ class Settings(BaseSettings):
     CHROMADB_PERSIST_DIR: str = "./data/chromadb"
     EMBEDDING_MODEL_NAME: str = "all-MiniLM-L6-v2"
 
-    # Optional Speaker Diarization
+    # Speaker Diarization Settings
+    ENABLE_SPEAKER_DIARIZATION: bool = True
+    ENABLE_EXPERIMENTAL_ACOUSTIC_DIARIZATION: bool = False
+    MAX_DIARIZATION_SPEAKERS: int = 8
     HUGGINGFACE_TOKEN: str = ""
 
     # Graceful Fallback Mode for Development

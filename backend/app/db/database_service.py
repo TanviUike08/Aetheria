@@ -1086,11 +1086,23 @@ class DatabaseService:
     # --------------------------------------------------------------------------
     # Task Operations
     # --------------------------------------------------------------------------
+    @staticmethod
+    def _format_task_row(row: Dict[str, Any], fallback_meeting_title: Optional[str] = None) -> Dict[str, Any]:
+        meetings_meta = row.get("meetings") if isinstance(row.get("meetings"), dict) else None
+        cleaned = {k: v for k, v in row.items() if k != "meetings"}
+        if "meeting_title" not in cleaned or cleaned.get("meeting_title") is None:
+            cleaned["meeting_title"] = (
+                meetings_meta.get("title") if meetings_meta and meetings_meta.get("title") is not None
+                else fallback_meeting_title
+            )
+        return cleaned
+
     def get_tasks(
         self,
         workspace_id: str,
         user_id: str,
         status: Optional[str] = None,
+        meeting_id: Optional[str] = None,
         jwt_token: Optional[str] = None
     ) -> List[Dict[str, Any]]:
         if not self.is_workspace_member(workspace_id, user_id, jwt_token=jwt_token):
@@ -1102,22 +1114,117 @@ class DatabaseService:
                 raise RuntimeError("Cannot query tasks: User JWT token is missing or unauthenticated.")
             try:
                 q = client.table("tasks")\
-                    .select("*, meetings!inner(workspace_id)")\
+                    .select("*, meetings!inner(workspace_id, title)")\
                     .eq("meetings.workspace_id", workspace_id)
                 if status:
                     q = q.eq("status", status)
+                if meeting_id:
+                    q = q.eq("meeting_id", str(meeting_id))
                 res = q.execute()
-                return res.data or []
+                return [self._format_task_row(row) for row in (res.data or [])]
             except Exception as e:
                 logger.error(f"Failed to fetch tasks from Supabase: {e}")
                 raise RuntimeError(f"Database error while querying tasks: {e}")
 
         # In-Memory local fallback
-        ws_meeting_ids = {m["id"] for m in self.meetings.values() if m.get("workspace_id") == str(workspace_id)}
-        tasks = [t for t in self.tasks.values() if t.get("meeting_id") in ws_meeting_ids]
+        ws_meetings = {
+            m["id"]: m for m in self.meetings.values()
+            if m.get("workspace_id") == str(workspace_id)
+        }
+        tasks = [
+            self._format_task_row(t, fallback_meeting_title=ws_meetings[t.get("meeting_id")].get("title"))
+            for t in self.tasks.values()
+            if t.get("meeting_id") in ws_meetings
+        ]
         if status:
             tasks = [t for t in tasks if t.get("status") == status]
+        if meeting_id:
+            tasks = [t for t in tasks if str(t.get("meeting_id")) == str(meeting_id)]
         return tasks
+
+    def create_task(
+        self,
+        user_id: str,
+        task_data: Dict[str, Any],
+        jwt_token: Optional[str] = None
+    ) -> Dict[str, Any]:
+        meeting_id = str(task_data.get("meeting_id") or "")
+        if not meeting_id:
+            raise ValueError("meeting_id is required.")
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        if settings.is_supabase_configured:
+            client = get_supabase_client(jwt_token)
+            if not client:
+                raise RuntimeError("Cannot create task: User JWT token is missing or unauthenticated.")
+            try:
+                m_res = client.table("meetings").select("id, workspace_id, title").eq("id", meeting_id).execute()
+                if not m_res.data:
+                    raise KeyError("Meeting not found")
+                meeting_row = m_res.data[0]
+                ws_id = meeting_row.get("workspace_id")
+                if not ws_id or not self.is_workspace_member(
+                    ws_id,
+                    user_id,
+                    required_roles=["owner", "admin", "member"],
+                    jwt_token=jwt_token,
+                ):
+                    raise PermissionError("Access denied: User is not authorized to create tasks in this workspace.")
+
+                insert_payload = {
+                    "meeting_id": meeting_id,
+                    "title": task_data["title"],
+                    "description": task_data.get("description"),
+                    "assigned_to_name": task_data.get("assigned_to_name"),
+                    "assigned_to_user_id": task_data.get("assigned_to_user_id"),
+                    "due_date": task_data.get("due_date"),
+                    "priority": task_data.get("priority", "medium"),
+                    "status": task_data.get("status", "pending"),
+                    "is_confirmed": bool(task_data.get("is_confirmed", True)),
+                    "updated_at": now_iso,
+                }
+                res = client.table("tasks").insert(insert_payload).execute()
+                if not res.data:
+                    raise RuntimeError("Task creation returned no record.")
+                return self._format_task_row(res.data[0], fallback_meeting_title=meeting_row.get("title"))
+            except (KeyError, PermissionError, ValueError):
+                raise
+            except Exception as e:
+                logger.error(f"Failed to create task in Supabase: {e}")
+                raise RuntimeError(f"Database error while creating task: {e}")
+
+        # In-Memory local fallback
+        meeting = self.meetings.get(meeting_id)
+        if not meeting:
+            raise KeyError("Meeting not found")
+        if not self.is_workspace_member(
+            meeting["workspace_id"],
+            user_id,
+            required_roles=["owner", "admin", "member"],
+        ):
+            raise PermissionError("Access denied: User is not authorized to create tasks in this workspace.")
+
+        task_id = str(uuid.uuid4())
+        new_task = {
+            "id": task_id,
+            "meeting_id": meeting_id,
+            "title": task_data["title"],
+            "description": task_data.get("description"),
+            "assigned_to_name": task_data.get("assigned_to_name"),
+            "assigned_to_user_id": task_data.get("assigned_to_user_id"),
+            "due_date": task_data.get("due_date"),
+            "priority": task_data.get("priority", "medium"),
+            "status": task_data.get("status", "pending"),
+            "is_confirmed": bool(task_data.get("is_confirmed", True)),
+            "evidence_segment_id": None,
+            "evidence_timestamp": None,
+            "quote_text": None,
+            "created_at": now_iso,
+            "updated_at": now_iso,
+        }
+        self.tasks[task_id] = new_task
+        return self._format_task_row(new_task, fallback_meeting_title=meeting.get("title"))
 
     def update_task(
         self,
@@ -1126,21 +1233,32 @@ class DatabaseService:
         update_fields: Dict[str, Any],
         jwt_token: Optional[str] = None
     ) -> Dict[str, Any]:
+        now_iso = datetime.now(timezone.utc).isoformat()
+
         if settings.is_supabase_configured:
             client = get_supabase_client(jwt_token)
             if not client:
                 raise RuntimeError("Cannot update task: User JWT token is missing or unauthenticated.")
             try:
-                t_res = client.table("tasks").select("id, meeting_id, meetings!inner(workspace_id)").eq("id", task_id).execute()
+                t_res = client.table("tasks").select("id, meeting_id, meetings!inner(workspace_id, title)").eq("id", task_id).execute()
                 if not t_res.data:
                     raise KeyError("Task not found")
                 task_row = t_res.data[0]
-                ws_id = task_row.get("meetings", {}).get("workspace_id")
-                if ws_id and not self.is_workspace_member(ws_id, user_id, jwt_token=jwt_token):
+                meeting_meta = task_row.get("meetings") if isinstance(task_row.get("meetings"), dict) else {}
+                ws_id = meeting_meta.get("workspace_id")
+                if not ws_id or not self.is_workspace_member(
+                    ws_id,
+                    user_id,
+                    required_roles=["owner", "admin", "member"],
+                    jwt_token=jwt_token,
+                ):
                     raise PermissionError("Access denied: User is not authorized to edit tasks in this workspace.")
 
-                res = client.table("tasks").update(update_fields).eq("id", task_id).execute()
-                return res.data[0]
+                fields_to_write = {**update_fields, "updated_at": now_iso}
+                res = client.table("tasks").update(fields_to_write).eq("id", task_id).execute()
+                if not res.data:
+                    raise KeyError("Task not found or access denied")
+                return self._format_task_row(res.data[0], fallback_meeting_title=meeting_meta.get("title"))
             except (KeyError, PermissionError):
                 raise
             except Exception as e:
@@ -1153,13 +1271,80 @@ class DatabaseService:
             raise KeyError("Task not found")
 
         meeting = self.meetings.get(task.get("meeting_id"))
-        if meeting and not self.is_workspace_member(meeting["workspace_id"], user_id):
+        if not meeting or not self.is_workspace_member(
+            meeting["workspace_id"],
+            user_id,
+            required_roles=["owner", "admin", "member"],
+        ):
             raise PermissionError("Access denied: User is not authorized to edit tasks in this workspace.")
 
+        nullable_fields = {"due_date", "description", "assigned_to_name", "assigned_to_user_id"}
         for k, v in update_fields.items():
-            if v is not None:
+            if k in nullable_fields or v is not None:
                 task[k] = v
-        return task
+        task["updated_at"] = now_iso
+        return self._format_task_row(task, fallback_meeting_title=meeting.get("title"))
+
+    def delete_task(
+        self,
+        task_id: str,
+        user_id: str,
+        jwt_token: Optional[str] = None
+    ) -> Dict[str, Any]:
+        if settings.is_supabase_configured:
+            client = get_supabase_client(jwt_token)
+            if not client:
+                raise RuntimeError("Cannot delete task: User JWT token is missing or unauthenticated.")
+            try:
+                t_res = client.table("tasks").select("id, meeting_id, meetings!inner(id, workspace_id, created_by)").eq("id", task_id).execute()
+                if not t_res.data:
+                    raise KeyError("Task not found")
+                task_row = t_res.data[0]
+                meeting_meta = task_row.get("meetings") if isinstance(task_row.get("meetings"), dict) else {}
+                ws_id = meeting_meta.get("workspace_id")
+                m_created_by = meeting_meta.get("created_by")
+                is_admin_or_owner = bool(
+                    ws_id and self.is_workspace_member(
+                        ws_id,
+                        user_id,
+                        required_roles=["owner", "admin"],
+                        jwt_token=jwt_token,
+                    )
+                )
+                is_meeting_creator = bool(m_created_by and str(m_created_by) == str(user_id))
+                if not (is_admin_or_owner or is_meeting_creator):
+                    raise PermissionError("Access denied: Only workspace owners, admins, or the meeting creator can delete tasks.")
+
+                del_res = client.table("tasks").delete().eq("id", task_id).execute()
+                if not del_res.data:
+                    raise KeyError("Task not found or deletion was denied")
+                return {"deleted": True, "task_id": str(task_id)}
+            except (KeyError, PermissionError):
+                raise
+            except Exception as e:
+                logger.error(f"Failed to delete task in Supabase: {e}")
+                raise RuntimeError(f"Database error while deleting task: {e}")
+
+        # In-Memory local fallback
+        task = self.tasks.get(str(task_id))
+        if not task:
+            raise KeyError("Task not found")
+        meeting = self.meetings.get(task.get("meeting_id"))
+        ws_id = meeting.get("workspace_id") if meeting else None
+        m_created_by = meeting.get("created_by") if meeting else None
+        is_admin_or_owner = bool(
+            ws_id and self.is_workspace_member(
+                ws_id,
+                user_id,
+                required_roles=["owner", "admin"],
+            )
+        )
+        is_meeting_creator = bool(m_created_by and str(m_created_by) == str(user_id))
+        if not (is_admin_or_owner or is_meeting_creator):
+            raise PermissionError("Access denied: Only workspace owners, admins, or the meeting creator can delete tasks.")
+
+        del self.tasks[str(task_id)]
+        return {"deleted": True, "task_id": str(task_id)}
 
     # --------------------------------------------------------------------------
     # Decision & Traceability Timeline Operations

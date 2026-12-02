@@ -13,6 +13,8 @@ class CitationItem(BaseModel):
     timestamp: float
     quote: str
     speaker: Optional[str] = "Speaker"
+    segment_id: Optional[str] = None
+    end_time: Optional[float] = None
 
 class AssistantQueryResponse(BaseModel):
     question: str

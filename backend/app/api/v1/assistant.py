@@ -68,14 +68,27 @@ def query_assistant(
         raw_date = r.get("meeting_date") or meeting_meta.get("meeting_date") or ""
         meeting_date = str(raw_date)[:10] if raw_date else ""
 
+        raw_chunk_id = r.get("chunk_id")
+        raw_end_time = r.get("end_time")
+        try:
+            start_ts = max(0.0, float(r.get("start_time", 0.0) or 0.0))
+        except (TypeError, ValueError):
+            start_ts = 0.0
+        try:
+            end_ts = max(0.0, float(raw_end_time)) if raw_end_time is not None else None
+        except (TypeError, ValueError):
+            end_ts = None
+
         citations.append(
             CitationItem(
                 meeting_id=m_id,
                 meeting_title=meeting_title,
                 meeting_date=meeting_date,
-                timestamp=float(r.get("start_time", 0.0)),
+                timestamp=start_ts,
                 quote=r.get("text", ""),
-                speaker=r.get("speaker", "Speaker")
+                speaker=r.get("speaker", "Speaker"),
+                segment_id=str(raw_chunk_id) if raw_chunk_id else None,
+                end_time=end_ts
             )
         )
 

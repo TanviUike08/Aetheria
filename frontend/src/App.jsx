@@ -16,6 +16,7 @@ import Sidebar from './components/layout/Sidebar';
 import AssistantDrawer from './components/assistant/AssistantDrawer';
 import TaskVerificationModal from './components/tasks/TaskVerificationModal';
 import CreateWorkspaceModal from './components/workspaces/CreateWorkspaceModal';
+import { buildCitationMeetingUrl } from './components/audio/audioPlayerUtils';
 
 // Pages
 import LoginPage from './pages/LoginPage';
@@ -217,6 +218,15 @@ function MainLayout() {
         assistantService.getDecisionTimeline(activeWorkspace.id),
         meetingService.getDashboardAnalytics(activeWorkspace.id),
       ]);
+      console.log('[App] Active workspace:', activeWorkspace.id);
+
+      console.log(
+        '[App] Meetings result:',
+        meetingsRes.status,
+        meetingsRes.status === 'fulfilled'
+          ? meetingsRes.value
+          : meetingsRes.reason
+      );
 
       if (meetingsRes.status === 'fulfilled') {
         setMeetings(meetingsRes.value || []);
@@ -246,6 +256,19 @@ function MainLayout() {
     fetchWorkspaceData();
   }, [fetchWorkspaceData]);
 
+  const syncAnalyticsWithTasks = useCallback((nextTasks) => {
+    setAnalytics((prev) => {
+      if (!prev) return prev;
+      const total = nextTasks.length;
+      const completed = nextTasks.filter((t) => t.status === 'completed').length;
+      return {
+        ...prev,
+        total_tasks: total,
+        task_completion_rate: total > 0 ? Math.round((completed / total) * 100) : 0,
+      };
+    });
+  }, []);
+
   // Handle task verification save
   const handleSaveVerifiedTask = async (updatedTask) => {
     const payload = {
@@ -259,17 +282,55 @@ function MainLayout() {
     };
     const saved = await taskService.updateTask(updatedTask.id, payload);
     const mergedTask = { ...updatedTask, ...(saved || {}), is_confirmed: true };
-    setTasks((prev) =>
-      prev.map((t) => (t.id === updatedTask.id ? mergedTask : t))
-    );
+    setTasks((prev) => {
+      const next = prev.map((t) => (t.id === updatedTask.id ? mergedTask : t));
+      syncAnalyticsWithTasks(next);
+      return next;
+    });
     setVerifyingTask(null);
   };
 
   // Handle direct task status change (e.g., from Kanban board drag)
   const handleTaskStatusChange = (taskId, updateData) => {
-    setTasks((prev) =>
-      prev.map((t) => (t.id === taskId ? { ...t, ...updateData } : t))
-    );
+    setTasks((prev) => {
+      const next = prev.map((t) => (t.id === taskId ? { ...t, ...updateData } : t));
+      syncAnalyticsWithTasks(next);
+      return next;
+    });
+  };
+
+  const handleCreateTask = async (payload) => {
+    const created = await taskService.createTask(payload);
+    if (created) {
+      setTasks((prev) => {
+        const next = [created, ...prev.filter((t) => t.id !== created.id)];
+        syncAnalyticsWithTasks(next);
+        return next;
+      });
+    }
+    return created;
+  };
+
+  const handleUpdateTask = async (taskId, updateData) => {
+    const saved = await taskService.updateTask(taskId, updateData);
+    setTasks((prev) => {
+      const next = prev.map((t) =>
+        t.id === taskId ? { ...t, ...(saved || updateData) } : t
+      );
+      syncAnalyticsWithTasks(next);
+      return next;
+    });
+    return saved;
+  };
+
+  const handleDeleteTask = async (taskId) => {
+    const result = await taskService.deleteTask(taskId);
+    setTasks((prev) => {
+      const next = prev.filter((t) => t.id !== taskId);
+      syncAnalyticsWithTasks(next);
+      return next;
+    });
+    return result;
   };
 
   // Handle meeting upload success
@@ -281,6 +342,24 @@ function MainLayout() {
       navigate('/meetings');
     }
   };
+
+  const handleNavigateToMeetingCitation = useCallback((meetingId, citation = null) => {
+    const cleanId = String(meetingId || '').trim();
+    if (!cleanId) return;
+    if (citation) {
+      const targetUrl = buildCitationMeetingUrl(cleanId, citation);
+      if (!targetUrl) return;
+      navigate(targetUrl, {
+        state: {
+          quote: citation.quote || '',
+          segmentId: citation.segment_id || null,
+          deepLinkAt: Date.now(),
+        },
+      });
+    } else {
+      navigate(`/meetings/${cleanId}`);
+    }
+  }, [navigate]);
 
   // Handle permanent meeting deletion
   const handleDeleteMeeting = async (meetingId) => {
@@ -398,11 +477,15 @@ function MainLayout() {
                 onSelectMeeting: (id) => navigate(`/meetings/${id}`),
                 onVerifyTask: (task) => setVerifyingTask(task),
                 onTaskUpdate: handleTaskStatusChange,
+                onCreateTask: handleCreateTask,
+                onUpdateTask: handleUpdateTask,
+                onDeleteTask: handleDeleteTask,
                 onUploadSuccess: handleUploadSuccess,
                 onDeleteMeeting: handleDeleteMeeting,
                 onUpdateMeeting: handleUpdateMeeting,
                 onOpenCreateWorkspace: () => setIsCreateWorkspaceOpen(true),
                 onRefreshWorkspaces: handleRefreshWorkspaces,
+                onNavigateMeetingCitation: handleNavigateToMeetingCitation,
               }}
             />
           </main>
@@ -414,7 +497,7 @@ function MainLayout() {
         isOpen={isAssistantOpen}
         onClose={() => setIsAssistantOpen(false)}
         workspaceId={activeWorkspace?.id}
-        onNavigateMeeting={(meetingId) => navigate(`/meetings/${meetingId}`)}
+        onNavigateMeeting={handleNavigateToMeetingCitation}
       />
 
       {/* Global Task Verification Modal */}
@@ -489,7 +572,16 @@ function UploadRoute() {
 }
 
 function MeetingDetailRoute() {
-  const { tasks, onVerifyTask, onDeleteMeeting, onUpdateMeeting, onRefresh } = useOutletContext();
+  const {
+    tasks,
+    onVerifyTask,
+    onCreateTask,
+    onUpdateTask,
+    onDeleteTask,
+    onDeleteMeeting,
+    onUpdateMeeting,
+    onRefresh,
+  } = useOutletContext();
   const navigate = useNavigate();
 
   return (
@@ -497,6 +589,9 @@ function MeetingDetailRoute() {
       tasks={tasks}
       onBack={() => navigate('/meetings')}
       onVerifyTask={onVerifyTask}
+      onCreateTask={onCreateTask}
+      onUpdateTask={onUpdateTask}
+      onDeleteTask={onDeleteTask}
       onDeleteMeeting={onDeleteMeeting}
       onUpdateMeeting={onUpdateMeeting}
       onMeetingUpdated={onRefresh}
@@ -518,25 +613,39 @@ function DecisionsRoute() {
 }
 
 function TasksRoute() {
-  const { tasks, onTaskUpdate, onVerifyTask } = useOutletContext();
+  const {
+    tasks,
+    meetings,
+    onTaskUpdate,
+    onVerifyTask,
+    onCreateTask,
+    onUpdateTask,
+    onDeleteTask,
+  } = useOutletContext();
 
   return (
     <TaskBoardPage
       tasks={tasks}
+      meetings={meetings}
       onTaskUpdate={onTaskUpdate}
       onVerifyTask={onVerifyTask}
+      onCreateTask={onCreateTask}
+      onUpdateTask={onUpdateTask}
+      onDeleteTask={onDeleteTask}
     />
   );
 }
 
 function AssistantRoute() {
-  const { activeWorkspace } = useOutletContext();
+  const { activeWorkspace, onNavigateMeetingCitation } = useOutletContext();
   const navigate = useNavigate();
 
   return (
     <AssistantPage
       workspaceId={activeWorkspace?.id}
-      onNavigateMeeting={(meetingId) => navigate(`/meetings/${meetingId}`)}
+      onNavigateMeeting={
+        onNavigateMeetingCitation || ((meetingId) => navigate(`/meetings/${meetingId}`))
+      }
     />
   );
 }

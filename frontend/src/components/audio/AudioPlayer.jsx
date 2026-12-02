@@ -40,11 +40,23 @@ const AudioPlayer = forwardRef(function AudioPlayer(
   const [audioError, setAudioError] = useState(null);
   const audioRef = useRef(null);
   const intervalRef = useRef(null);
+  const pendingSeekRef = useRef(null);
 
   const hasAudioUrl = Boolean(audioUrl);
   const hasPlayableAudio = hasAudioUrl && !audioError;
   const effectiveDuration = (hasPlayableAudio && mediaDuration) ? mediaDuration : (duration || 60);
   const useSilentTimeline = shouldRunSilentTimeline({ audioUrl, audioError });
+
+  const applyPendingSeek = (audio, knownDuration) => {
+    if (!audio || audio.readyState < 1 || pendingSeekRef.current === null) return;
+    const target = pendingSeekRef.current;
+    pendingSeekRef.current = null;
+    const maxDur =
+      Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : knownDuration;
+    const clamped = Math.max(0, maxDur > 0 ? Math.min(maxDur, target) : target);
+    audio.currentTime = clamped;
+    onTimeUpdate(clamped);
+  };
 
   // Trigger <audio> load when audioUrl changes
   useEffect(() => {
@@ -63,10 +75,16 @@ const AudioPlayer = forwardRef(function AudioPlayer(
     audio.volume = volume;
   }, [hasAudioUrl, playbackRate, isMuted, volume]);
 
-  // Sync external time jumps only when audio currentTime diverges significantly
+  // Sync external time jumps cleanly, deferring seek if <audio> metadata is not yet loaded
   useEffect(() => {
     const audio = audioRef.current;
     if (!hasPlayableAudio || !audio) return;
+    if (audio.readyState < 1) {
+      if (currentTime > 0) {
+        pendingSeekRef.current = currentTime;
+      }
+      return;
+    }
     if (Math.abs(audio.currentTime - currentTime) > 0.6) {
       audio.currentTime = Math.max(0, Math.min(effectiveDuration, currentTime));
     }
@@ -140,8 +158,30 @@ const AudioPlayer = forwardRef(function AudioPlayer(
   };
 
   useImperativeHandle(ref, () => ({
+    seekTo(timeInSeconds) {
+      const target = Math.max(0, Number(timeInSeconds) || 0);
+      if (hasAudioUrl && audioRef.current) {
+        const audio = audioRef.current;
+        if (audio.readyState >= 1) {
+          const maxDur =
+            Number.isFinite(audio.duration) && audio.duration > 0
+              ? audio.duration
+              : effectiveDuration;
+          const clamped = Math.max(0, maxDur > 0 ? Math.min(maxDur, target) : target);
+          pendingSeekRef.current = null;
+          audio.currentTime = clamped;
+          onTimeUpdate(clamped);
+        } else {
+          pendingSeekRef.current = target;
+          onTimeUpdate(target);
+        }
+      } else {
+        onTimeUpdate(target);
+      }
+    },
     seekAndPlay(timeInSeconds) {
       const clamped = Math.max(0, Math.min(effectiveDuration, Number(timeInSeconds) || 0));
+      pendingSeekRef.current = null;
       onTimeUpdate(clamped);
       if (hasAudioUrl && audioRef.current) {
         startPlaybackDirectly(clamped);
@@ -378,13 +418,16 @@ const AudioPlayer = forwardRef(function AudioPlayer(
             }}
             onLoadedMetadata={(e) => {
               const d = e.currentTarget.duration;
+              const knownDur = Number.isFinite(d) && d > 0 ? d : (duration || 60);
               if (Number.isFinite(d) && d > 0) {
                 setMediaDuration(d);
               }
+              applyPendingSeek(e.currentTarget, knownDur);
               setIsReady(true);
               setIsLoadingAudio(false);
             }}
-            onCanPlay={() => {
+            onCanPlay={(e) => {
+              applyPendingSeek(e.currentTarget, effectiveDuration);
               setIsReady(true);
               setIsLoadingAudio(false);
             }}
